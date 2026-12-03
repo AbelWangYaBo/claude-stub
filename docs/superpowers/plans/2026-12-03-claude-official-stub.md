@@ -4312,3 +4312,5 @@ claude -p "用 WebFetch 工具抓取 https://astral.sh ，然后用一句话告�
 - 公开之前扫了一遍要进仓库的 44 个文件和已有的提交历史：没有令牌和密钥，没有本机绝对路径。
 - 仓库已改为 public，Pages 已开启，构建方式是 GitHub Actions，地址是 <https://abelwangyabo.github.io/claude-stub/>。
 - 文档站的工作流第一次运行失败，停在任务的“Set up job”一步：`Unable to resolve action astral-sh/setup-uv@v10, unable to find version v10`。原因是这个仓库没有维护大版本标签，只有 `v1` 到 `v7`，而最新发布是 `v10.4.1`。我事先只查了“最新发布是哪个版本”，没有查“大版本标签存不存在”，另外四个 action 的大版本标签也因此没有被真正验证到。逐个查过之后确认：另外四个的都在，只有 `setup-uv` 要改成确切版本。
+- 改成 `astral-sh/setup-uv@v10.4.1` 后推送，工作流第二次运行通过，两个任务的每一步都是 success。
+- 从本机访问 <https://abelwangyabo.github.io/claude-stub/> 和它的 `qa.html`，都是 HTTP 200。取回的两个页面和本地执行 `uv run python -m claude_stub.docs_site` 生成的逐字节一致。本机直连 github.io 前两次超时，第三次成功。
