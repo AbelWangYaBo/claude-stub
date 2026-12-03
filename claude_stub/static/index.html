@@ -1,0 +1,885 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>本地桩账本 · Claude Code → api.anthropic.com</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --paper: #f4efe4;
+    --ink: #201c17;
+    --ink-2: #6a6154;
+    --rule: #d8cebb;
+    --rule-strong: #9a8f7a;
+    --mark: #e8dec9;
+    --allow: #1c6b46;
+    --block: #b3261e;
+    --serif: "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", serif;
+    --sans: "Hiragino Sans GB", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --paper: #18191c;
+      --ink: #ebe5d8;
+      --ink-2: #a59d8e;
+      --rule: #2f3137;
+      --rule-strong: #5d606a;
+      --mark: #26282e;
+      --allow: #74d6a6;
+      --block: #ff8578;
+    }
+    body::before {
+      filter: invert(1);
+    }
+  }
+  * {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--paper);
+    color: var(--ink);
+    font: 15px/1.65 var(--sans);
+    font-variant-numeric: tabular-nums;
+  }
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    opacity: 0.5;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 .05 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+  .sheet {
+    position: relative;
+    z-index: 1;
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 40px 32px 64px;
+  }
+  h1,
+  h2,
+  .big-date {
+    margin: 0;
+    font-family: var(--serif);
+    font-weight: 700;
+  }
+  h1 {
+    font-size: 34px;
+    letter-spacing: 0.12em;
+    line-height: 1.2;
+  }
+  h2 {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.24em;
+    color: var(--ink-2);
+  }
+  code,
+  .mono {
+    font-family: var(--mono);
+    font-size: 0.92em;
+  }
+  .muted {
+    color: var(--ink-2);
+  }
+  button,
+  input {
+    font: inherit;
+    color: inherit;
+  }
+  button:disabled {
+    opacity: 0.3;
+    cursor: default;
+  }
+  button:focus-visible,
+  input:focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+  }
+
+  .masthead {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px 32px;
+    padding-bottom: 20px;
+    border-bottom: 3px double var(--rule-strong);
+  }
+  .pages {
+    flex-basis: 100%;
+    display: flex;
+    gap: 22px;
+    font-family: var(--serif);
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: 0.22em;
+  }
+  .pages a {
+    padding-bottom: 3px;
+    border-bottom: 1.5px solid transparent;
+    color: var(--ink-2);
+    text-decoration: none;
+  }
+  .pages a:hover,
+  .pages a[aria-current="page"] {
+    color: var(--ink);
+  }
+  .pages a[aria-current="page"] {
+    border-bottom-color: var(--ink);
+  }
+  .sub {
+    margin: 6px 0 0;
+    color: var(--ink-2);
+  }
+  .tools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tools button {
+    height: 34px;
+    min-width: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--rule-strong);
+    border-radius: 4px;
+    background: transparent;
+    cursor: pointer;
+  }
+  #date {
+    height: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--rule-strong);
+    border-radius: 4px;
+    background: transparent;
+    font-family: var(--mono);
+  }
+  #refresh {
+    margin-left: 10px;
+    letter-spacing: 0.12em;
+  }
+
+  .headline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px 32px;
+    padding: 28px 0 20px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .big-date {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    font-size: 76px;
+    letter-spacing: 0.02em;
+    line-height: 0.95;
+  }
+  .big-date .ym {
+    display: flex;
+    flex-direction: column;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.18em;
+    line-height: 1.6;
+    color: var(--ink-2);
+  }
+  .totals {
+    display: flex;
+    gap: 36px;
+    margin: 0;
+  }
+  .totals div {
+    display: flex;
+    flex-direction: column-reverse;
+    align-items: flex-end;
+  }
+  .totals dt {
+    font-size: 13px;
+    letter-spacing: 0.2em;
+    color: var(--ink-2);
+  }
+  .totals dd {
+    margin: 0;
+    font-family: var(--serif);
+    font-size: 30px;
+    font-weight: 700;
+    line-height: 1.1;
+  }
+  .totals dd.alert {
+    color: var(--block);
+  }
+
+  .columns {
+    display: grid;
+    grid-template-columns: 280px 1fr;
+    gap: 0 40px;
+  }
+  .days-inner {
+    position: sticky;
+    top: 0;
+    padding: 24px 0;
+  }
+  .days-head {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 14px;
+    padding: 12px 8px 0;
+    font-size: 12px;
+    letter-spacing: 0.14em;
+    color: var(--ink-2);
+  }
+  .days ol {
+    margin: 12px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .days button {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 14px;
+    width: 100%;
+    padding: 7px 8px;
+    border: 0;
+    border-bottom: 1px solid var(--rule);
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+  }
+  .days button:hover,
+  .days button[aria-current="true"] {
+    background: var(--mark);
+  }
+  .days button[aria-current="true"] {
+    font-weight: 700;
+  }
+  .days .d {
+    font-family: var(--mono);
+  }
+  .days .empty {
+    padding: 12px 8px;
+  }
+
+  main > section,
+  .sheet > section {
+    padding: 24px 0;
+    border-bottom: 1px solid var(--rule);
+  }
+  .section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    margin-bottom: 8px;
+  }
+  .section-head h2 {
+    margin-right: auto;
+  }
+
+  table.ledger {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  .ledger th {
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-align: left;
+    color: var(--ink-2);
+    border-bottom: 1px solid var(--rule-strong);
+  }
+  .ledger td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--rule);
+    vertical-align: middle;
+  }
+  .ledger .num {
+    text-align: right;
+  }
+  .ledger tr.clickable {
+    cursor: pointer;
+  }
+  .ledger tr.clickable:hover td {
+    background: var(--mark);
+  }
+  .empty {
+    padding: 26px 10px;
+    font-family: var(--serif);
+    letter-spacing: 0.1em;
+    text-align: center;
+    color: var(--ink-2);
+  }
+  .types td:first-child {
+    font-family: var(--mono);
+  }
+  .bar {
+    min-width: 120px;
+  }
+  .bar i {
+    display: block;
+    height: 12px;
+    margin: 5px 0;
+    background: var(--ink);
+    opacity: 0.82;
+    transform-origin: left;
+    animation: grow 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+  .logs td {
+    font-size: 14px;
+  }
+  .t,
+  .rtype,
+  .host {
+    font-family: var(--mono);
+  }
+  .t {
+    color: var(--ink-2);
+  }
+  tr.detail > td {
+    padding: 14px 16px 18px;
+    background: var(--mark);
+  }
+  .detail dl {
+    display: grid;
+    grid-template-columns: 110px 1fr;
+    gap: 4px 16px;
+    margin: 0;
+  }
+  .detail dt {
+    font-size: 13px;
+    letter-spacing: 0.1em;
+    color: var(--ink-2);
+  }
+  .detail dd {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 13px;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+
+  .mark,
+  .seal {
+    display: inline-block;
+    padding: 2px 6px 2px 9px;
+    border: 1.5px solid currentColor;
+    border-radius: 3px;
+    font-family: var(--serif);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.22em;
+    line-height: 1.5;
+    color: var(--allow);
+    transform: rotate(-3deg);
+  }
+  .mark.blocked,
+  .seal.blocked {
+    color: var(--block);
+  }
+  .seal {
+    background: transparent;
+    cursor: pointer;
+  }
+  .seal:active {
+    transform: rotate(-3deg) scale(0.9);
+  }
+  .pager {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .pager button {
+    padding: 3px 10px;
+    border: 1px solid var(--rule-strong);
+    border-radius: 4px;
+    background: transparent;
+    cursor: pointer;
+  }
+  #q {
+    height: 32px;
+    width: 240px;
+    padding: 0 10px;
+    border: 1px solid var(--rule-strong);
+    border-radius: 4px;
+    background: transparent;
+  }
+
+  /* 文档页（使用说明、常见问题）：渲染出来的 Markdown */
+  .sheet.doc {
+    max-width: 940px;
+  }
+  .doc-body {
+    padding: 8px 0 40px;
+  }
+  .doc-body h1,
+  .doc-body h2,
+  .doc-body h3 {
+    font-family: var(--serif);
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .doc-body h1 {
+    margin: 28px 0 14px;
+    font-size: 32px;
+    letter-spacing: 0.06em;
+    line-height: 1.25;
+  }
+  .doc-body h2 {
+    margin: 40px 0 12px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--rule-strong);
+    font-size: 21px;
+    letter-spacing: 0.08em;
+  }
+  .doc-body h3 {
+    margin: 26px 0 8px;
+    font-size: 17px;
+    letter-spacing: 0.06em;
+  }
+  .doc-body p,
+  .doc-body ul,
+  .doc-body ol,
+  .doc-body blockquote,
+  .doc-body pre,
+  .doc-body table {
+    margin: 0 0 12px;
+  }
+  .doc-body ul,
+  .doc-body ol {
+    padding-left: 1.5em;
+  }
+  .doc-body li {
+    margin: 4px 0;
+  }
+  .doc-body a {
+    color: inherit;
+    text-underline-offset: 3px;
+  }
+  .doc-body code {
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: var(--mark);
+  }
+  .doc-body pre {
+    padding: 14px 16px;
+    border-radius: 4px;
+    background: var(--mark);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .doc-body pre code {
+    padding: 0;
+    background: none;
+    font-size: 13px;
+    line-height: 1.6;
+  }
+  .doc-body table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  .doc-body th {
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-align: left;
+    color: var(--ink-2);
+    border-bottom: 1px solid var(--rule-strong);
+  }
+  .doc-body td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--rule);
+    vertical-align: top;
+  }
+  .doc-body blockquote {
+    padding: 2px 0 2px 16px;
+    border-left: 3px solid var(--rule-strong);
+    color: var(--ink-2);
+  }
+  .doc-body hr {
+    margin: 24px 0;
+    border: 0;
+    border-top: 1px solid var(--rule);
+  }
+
+  .sheet > * {
+    animation: rise 0.55s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+  .sheet > *:nth-child(2) {
+    animation-delay: 0.06s;
+  }
+  .sheet > *:nth-child(3) {
+    animation-delay: 0.12s;
+  }
+  .sheet > *:nth-child(4) {
+    animation-delay: 0.18s;
+  }
+  @keyframes rise {
+    from {
+      opacity: 0;
+      transform: translateY(10px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+  @keyframes grow {
+    from {
+      transform: scaleX(0);
+    }
+    to {
+      transform: scaleX(1);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * {
+      animation: none !important;
+    }
+  }
+
+  @media (max-width: 960px) {
+    .sheet {
+      padding: 24px 16px 48px;
+    }
+    .columns {
+      grid-template-columns: 1fr;
+    }
+    .days-inner {
+      position: static;
+    }
+    .days-head {
+      display: none;
+    }
+    .days ol {
+      display: flex;
+      gap: 4px;
+      overflow-x: auto;
+    }
+    .days button {
+      width: auto;
+      white-space: nowrap;
+      border: 1px solid var(--rule);
+      border-radius: 4px;
+    }
+    .days .empty {
+      flex: 1;
+    }
+    .big-date {
+      font-size: 56px;
+    }
+    .totals {
+      gap: 22px;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <header class="masthead">
+    <!--NAV-->
+    <div>
+      <h1>本地桩账本</h1>
+      <p class="sub"><code>Claude Code</code> → <code>api.anthropic.com</code>，由本机应答，这里是每一笔的记录</p>
+    </div>
+    <div class="tools">
+      <button type="button" id="prev" aria-label="前一天">‹</button>
+      <input type="date" id="date" aria-label="日期">
+      <button type="button" id="next" aria-label="后一天">›</button>
+      <button type="button" id="refresh">刷新</button>
+    </div>
+  </header>
+
+  <section class="headline">
+    <div class="big-date">
+      <span id="d-day">--</span>
+      <span class="ym"><span id="d-ym"></span><span id="d-week"></span></span>
+    </div>
+    <dl class="totals">
+      <div><dt>当日请求</dt><dd id="t-total">--</dd></div>
+      <div><dt>请求类型</dt><dd id="t-types">--</dd></div>
+      <div><dt>网站</dt><dd id="t-sites">--</dd></div>
+      <div><dt>拦截中</dt><dd id="t-blocked">--</dd></div>
+    </dl>
+  </section>
+
+  <div class="columns">
+    <aside class="days">
+      <div class="days-inner">
+        <h2>按天</h2>
+        <div class="days-head" aria-hidden="true"><span>日期</span><span>请求</span><span>类型</span></div>
+        <ol id="days"></ol>
+      </div>
+    </aside>
+    <main>
+      <section>
+        <h2>请求类型</h2>
+        <table class="ledger types">
+          <thead><tr><th>类型</th><th class="num">次数</th><th>占比</th></tr></thead>
+          <tbody id="types"></tbody>
+        </table>
+      </section>
+      <section>
+        <div class="section-head">
+          <h2>请求日志</h2>
+          <span class="muted" id="req-count"></span>
+          <span class="pager">
+            <button type="button" id="p-prev">上一页</button>
+            <span class="muted" id="p-info"></span>
+            <button type="button" id="p-next">下一页</button>
+          </span>
+        </div>
+        <table class="ledger logs">
+          <thead><tr><th>时间</th><th>类型</th><th>域名</th><th>结果</th><th class="num">耗时</th></tr></thead>
+          <tbody id="logs"></tbody>
+        </table>
+      </section>
+    </main>
+  </div>
+
+  <section>
+    <div class="section-head">
+      <h2>网站</h2>
+      <span class="muted" id="site-count"></span>
+      <input type="search" id="q" placeholder="搜索主机名" aria-label="搜索主机名">
+      <span class="pager" id="s-pager" hidden>
+        <button type="button" id="s-prev">上一页</button>
+        <span class="muted" id="s-info"></span>
+        <button type="button" id="s-next">下一页</button>
+      </span>
+    </div>
+    <table class="ledger">
+      <thead><tr><th>主机</th><th class="num">查询次数</th><th>首次发现</th><th>最近发现</th><th>状态</th></tr></thead>
+      <tbody id="sites"></tbody>
+    </table>
+  </section>
+</div>
+<script>
+  const WEEK = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+  const $ = (id) => document.getElementById(id);
+  const state = { date: today(), page: 1, sitesPage: 1, query: "" };
+
+  function today() {
+    const now = new Date();
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  }
+
+  function pad(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function shift(date, days) {
+    const d = new Date(`${date}T00:00:00`);
+    d.setDate(d.getDate() + days);
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function esc(value) {
+    const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+    return value == null ? "" : String(value).replace(/[&<>"']/g, (c) => entities[c]);
+  }
+
+  async function api(path, init) {
+    const options = init && init.body ? { ...init, headers: { "Content-Type": "application/json" } } : init;
+    const response = await fetch(path, options);
+    if (!response.ok) {
+      throw new Error(`${response.status} ${response.url}`);
+    }
+    return response.json();
+  }
+
+  function emptyRow(columns, text) {
+    return `<tr><td class="empty" colspan="${columns}">${text}</td></tr>`;
+  }
+
+  const clock = (iso) => esc(iso).slice(11, 19);
+  const monthDay = (iso) => esc(iso).slice(5, 10);
+
+  function renderDate() {
+    const [year, month, day] = state.date.split("-").map(Number);
+    $("d-day").textContent = pad(day);
+    $("d-ym").textContent = `${year} 年 ${month} 月`;
+    $("d-week").textContent = WEEK[new Date(year, month - 1, day).getDay()];
+    $("date").value = state.date;
+    $("next").disabled = state.date >= today();
+  }
+
+  async function loadDays() {
+    const days = await api("/api/days");
+    const rows = days.map(
+      (d) =>
+        `<li><button type="button" data-date="${d.date}" aria-current="${d.date === state.date}"><span class="d">${d.date.slice(5)}</span><span class="num">${d.total}</span><span class="num muted">${d.types}</span></button></li>`
+    );
+    $("days").innerHTML = rows.length ? rows.join("") : '<li class="empty">还没有记录</li>';
+  }
+
+  async function loadStats() {
+    const stats = await api(`/api/stats?date=${state.date}`);
+    $("t-total").textContent = stats.total;
+    $("t-types").textContent = stats.types.length;
+    const max = Math.max(1, ...stats.types.map((t) => t.count));
+    const rows = stats.types.map(
+      (t) =>
+        `<tr><td>${esc(t.rtype)}</td><td class="num">${t.count}</td><td class="bar"><i style="width: ${Math.round((t.count / max) * 100)}%"></i></td></tr>`
+    );
+    $("types").innerHTML = rows.length ? rows.join("") : emptyRow(3, "这一天没有请求");
+  }
+
+  function resultOf(item) {
+    if (item.action === "allowed") {
+      return '<span class="mark">放行</span>';
+    }
+    if (item.action === "blocked") {
+      return '<span class="mark blocked">拦截</span>';
+    }
+    return `<span class="mono muted">${item.status}</span>`;
+  }
+
+  async function loadRequests() {
+    const data = await api(`/api/requests?date=${state.date}&page=${state.page}`);
+    const pages = Math.max(1, Math.ceil(data.total / data.page_size));
+    $("req-count").textContent = `共 ${data.total} 条`;
+    $("p-info").textContent = `第 ${state.page} / ${pages} 页`;
+    $("p-prev").disabled = state.page <= 1;
+    $("p-next").disabled = state.page >= pages;
+    const rows = data.items.map(
+      (item) =>
+        `<tr class="clickable" data-id="${item.id}"><td class="t">${clock(item.ts)}</td><td class="rtype">${esc(item.rtype)}</td><td>${esc(item.domain)}</td><td>${resultOf(item)}</td><td class="num">${item.duration_ms} ms</td></tr>`
+    );
+    $("logs").innerHTML = rows.length ? rows.join("") : emptyRow(5, "这一天没有请求");
+  }
+
+  async function toggleDetail(row) {
+    const wasOpen = row.nextElementSibling?.classList.contains("detail");
+    $("logs").querySelector("tr.detail")?.remove();
+    if (wasOpen) {
+      return;
+    }
+    const item = await api(`/api/requests/${row.dataset.id}`);
+    const headers = (map) =>
+      Object.entries(map ?? {})
+        .map(([name, value]) => `${name}: ${value}`)
+        .join("\n");
+    const pretty = (text) => {
+      try {
+        return JSON.stringify(JSON.parse(text), null, 2);
+      } catch {
+        return text;
+      }
+    };
+    row.insertAdjacentHTML(
+      "afterend",
+      `<tr class="detail"><td colspan="5"><dl>
+        <dt>请求</dt><dd>${esc(item.method)} ${esc(item.path)}${item.query ? `?${esc(item.query)}` : ""}</dd>
+        <dt>请求头</dt><dd>${esc(headers(item.request_headers))}</dd>
+        <dt>请求体</dt><dd>${esc(item.request_body || "（空）")}</dd>
+        <dt>响应</dt><dd>${item.status}${item.error ? ` · ${esc(item.error)}` : ""}</dd>
+        <dt>响应头</dt><dd>${esc(headers(item.response_headers))}</dd>
+        <dt>响应体</dt><dd>${esc(pretty(item.response_body) || "（空）")}</dd>
+      </dl></td></tr>`
+    );
+  }
+
+  // 网站列表一次只取一页，网站再多也不会把浏览器拖慢。标题区的两个数字是全部网站的总数。
+  async function loadSites() {
+    const data = await api(`/api/sites?search=${encodeURIComponent(state.query)}&page=${state.sitesPage}`);
+    $("t-sites").textContent = data.site_total;
+    $("t-blocked").textContent = data.blocked_total;
+    $("t-blocked").classList.toggle("alert", data.blocked_total > 0);
+    $("site-count").textContent = state.query ? `匹配 ${data.total} 个` : "";
+    const pages = Math.max(1, Math.ceil(data.total / data.page_size));
+    $("s-pager").hidden = pages <= 1;
+    $("s-info").textContent = `第 ${data.page} / ${pages} 页`;
+    $("s-prev").disabled = data.page <= 1;
+    $("s-next").disabled = data.page >= pages;
+    const rows = data.items.map((s) => {
+      const label = s.blocked ? "拦截" : "放行";
+      return `<tr><td class="host">${esc(s.host)}</td><td class="num">${s.check_count}</td><td class="t">${monthDay(s.first_seen_at)}</td><td class="t">${monthDay(s.last_seen_at)}</td><td><button type="button" class="seal${s.blocked ? " blocked" : ""}" data-host="${esc(s.host)}" aria-pressed="${s.blocked}" title="点击改为${s.blocked ? "放行" : "拦截"}">${label}</button></td></tr>`;
+    });
+    $("sites").innerHTML = data.items.length
+      ? rows.join("")
+      : emptyRow(5, state.query ? "没有匹配的网站" : "还没有网站");
+  }
+
+  function setDate(date) {
+    state.date = date;
+    state.page = 1;
+    renderDate();
+    loadDays();
+    loadStats();
+    loadRequests();
+  }
+
+  function refreshAll() {
+    renderDate();
+    loadDays();
+    loadStats();
+    loadRequests();
+    loadSites();
+  }
+
+  $("prev").addEventListener("click", () => setDate(shift(state.date, -1)));
+  $("next").addEventListener("click", () => setDate(shift(state.date, 1)));
+  $("date").addEventListener("change", (event) => event.target.value && setDate(event.target.value));
+  $("refresh").addEventListener("click", refreshAll);
+  $("days").addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-date]");
+    if (button) {
+      setDate(button.dataset.date);
+    }
+  });
+  $("p-prev").addEventListener("click", () => {
+    state.page -= 1;
+    loadRequests();
+  });
+  $("p-next").addEventListener("click", () => {
+    state.page += 1;
+    loadRequests();
+  });
+  $("logs").addEventListener("click", (event) => {
+    const row = event.target.closest("tr.clickable");
+    if (row) {
+      toggleDetail(row);
+    }
+  });
+  $("s-prev").addEventListener("click", () => {
+    state.sitesPage -= 1;
+    loadSites();
+  });
+  $("s-next").addEventListener("click", () => {
+    state.sitesPage += 1;
+    loadSites();
+  });
+  $("sites").addEventListener("click", async (event) => {
+    const seal = event.target.closest("button.seal");
+    if (!seal) {
+      return;
+    }
+    const blocked = seal.getAttribute("aria-pressed") !== "true";
+    await api(`/api/sites/${encodeURIComponent(seal.dataset.host)}`, {
+      method: "PUT",
+      body: JSON.stringify({ blocked }),
+    });
+    loadSites();
+  });
+  let searchTimer;
+  $("q").addEventListener("input", (event) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.query = event.target.value.trim();
+      state.sitesPage = 1;
+      loadSites();
+    }, 200);
+  });
+
+  refreshAll();
+</script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+[project]
+name = "claude-stub"
+version = "0.1.0"
+description = "本机冒充 api.anthropic.com 应答 Claude Code 的 WebFetch 域名预检，并把每个请求和返回入库"
+requires-python = ">=3.12"
+dependencies = [
+    "aiosqlite>=0.22.1",
+    "alembic>=1.20.1",
+    "cryptography>=51.0.0",
+    "fastapi>=0.165.0",
+    "markdown-it-py>=4.3.0",
+    "sqlalchemy[asyncio]>=2.1.9",
+    "uvicorn>=0.55.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx==0.28.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["claude_stub/tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# 测试用 pytest-asyncio；anyio 自带的 pytest 插件用不到，且在 pytest 9 下会报弃用警告。
+addopts = "-p no:anyio"
