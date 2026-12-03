@@ -4061,9 +4061,9 @@ def downgrade() -> None:
 
 - [x] **Step 1: 写测试，确认失败**（`ImportError`，模块还不存在）
 - [x] **Step 2: 写实现，确认通过**。渲染和样式复用 `pages.py`。站点在仓库自己的子路径下，两个文档页之间用相对路径链接；导航里另有一个回到仓库的链接
-- [x] **Step 3: 工作流**。推送到 `main` 时执行 `uv run python -m claude_stub.docs_site` 并发布。用到的 5 个 action 的版本是在 GitHub 上逐个查过的最新大版本
+- [x] **Step 3: 工作流**。推送到 `main` 时执行 `uv run python -m claude_stub.docs_site` 并发布。用到的 5 个 action 的版本是在 GitHub 上查过的：四个用大版本标签；`astral-sh/setup-uv` 没有维护大版本标签，写的是确切版本
 - [x] **Step 4: 全量测试**：`uv run pytest -q`，`55 passed`
-- [ ] **Step 5: 提交并推送，仓库改为 public，开启 Pages，确认站点能访问**。结果记在文末的验证记录里
+- [x] **Step 5: 提交并推送，仓库改为 public，开启 Pages**。工作流第一次运行就失败了：`astral-sh/setup-uv@v10` 解析不到，已改成确切版本。经过和重跑的结果见文末的验证记录
 
 **产出代码** `claude_stub/docs_site.py`
 
@@ -4220,7 +4220,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10
+      # setup-uv 没有维护大版本标签（v10 不存在），所以写确切的版本号。
+      - uses: astral-sh/setup-uv@v10.4.1
       - run: uv sync --frozen
       - run: uv run python -m claude_stub.docs_site
       - uses: actions/configure-pages@v6
@@ -4302,3 +4303,12 @@ claude -p "用 WebFetch 工具抓取 https://astral.sh ，然后用一句话告�
 
 - 49 个测试通过。
 - 100 万条实测：把一整年的 60 万条归档用了 5.3 秒，内容逐项核对一致。归档后主库文件还是 324 MB，空间由新记录复用。
+
+**2026-12-03 补充：网站表支撑千万行；仓库公开，加上文档站。**
+
+- 55 个测试通过，`uv run alembic check` 没有差异。
+- 1000 万个网站：各项耗时、搜索不再产生中间文件、结果和 SQL 一致，见设计文档第 17 节。
+- 无头 Chrome 里 9 项检查全部通过。其中“先发后到的旧结果没有覆盖新结果”这一项，修改前失败，修改后通过。
+- 公开之前扫了一遍要进仓库的 44 个文件和已有的提交历史：没有令牌和密钥，没有本机绝对路径。
+- 仓库已改为 public，Pages 已开启，构建方式是 GitHub Actions，地址是 <https://abelwangyabo.github.io/claude-stub/>。
+- 文档站的工作流第一次运行失败，停在任务的“Set up job”一步：`Unable to resolve action astral-sh/setup-uv@v10, unable to find version v10`。原因是这个仓库没有维护大版本标签，只有 `v1` 到 `v7`，而最新发布是 `v10.4.1`。我事先只查了“最新发布是哪个版本”，没有查“大版本标签存不存在”，另外四个 action 的大版本标签也因此没有被真正验证到。逐个查过之后确认：另外四个的都在，只有 `setup-uv` 要改成确切版本。
