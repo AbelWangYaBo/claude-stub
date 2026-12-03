@@ -1,3 +1,4 @@
+import asyncio
 import datetime as dt
 
 from sqlalchemy import event, text
@@ -42,16 +43,77 @@ async def test_list_sites_is_paginated_newest_first(temp_db):
     assert len(second) == 150 - db.SITES_PAGE_SIZE
     assert not {s["host"] for s in first} & {s["host"] for s in second}
     assert first[0]["host"] == "site149.example"
-    assert len(hits) == 10
+    total_hits, hits = await db.list_sites(search="site12")
+    assert total_hits == 10 and len(hits) == 10
+    assert await db.list_sites(search="no-such-host") == (0, [])
 
 
-async def test_site_totals_count_every_site_not_just_one_page(temp_db):
+async def test_site_totals_follow_inserts_toggles_and_deletes_even_outside_the_service(temp_db):
     for i in range(5):
         await db.touch_site(f"site{i}.example")
     await db.set_blocked("site0.example", True)
-    await db.set_blocked("site1.example", True)
+    assert await db.count_sites() == (5, 1)
 
-    assert await db.count_sites() == (5, 2)
+    async with db.engine().begin() as connection:  # 绕过服务，直接用 SQL 改表
+        await connection.execute(
+            text(
+                "INSERT INTO sites (host, blocked, first_seen_at, last_seen_at) "
+                "VALUES ('manual.example', 1, '2026-01-01 00:00:00.000000', '2026-01-01 00:00:00.000000')"
+            )
+        )
+        await connection.execute(text("UPDATE sites SET blocked = 1 WHERE host = 'site1.example'"))
+        await connection.execute(text("UPDATE sites SET blocked = 0 WHERE host = 'site0.example'"))
+        await connection.execute(text("DELETE FROM sites WHERE host = 'site2.example'"))
+
+    assert await db.count_sites() == (5, 2)  # 5 个减 1 加 1；被拦截的是 site1 和 manual
+
+
+async def test_parallel_checks_of_a_new_site_are_all_counted_without_errors(temp_db):
+    # Claude Code 在同一轮里并行抓同一个新域名下的几个网址时，对这个域名的预检会同时到达。
+    results = await asyncio.gather(*(db.touch_site("new.example") for _ in range(20)), return_exceptions=True)
+
+    assert [result for result in results if isinstance(result, BaseException)] == []
+    total, sites = await db.list_sites()
+    assert (total, sites[0]["host"], sites[0]["check_count"]) == (1, "new.example", 20)
+
+
+async def test_site_list_and_totals_use_indexes_instead_of_sorting_or_scanning_every_row(temp_db):
+    statements = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        statements.append((statement, parameters))
+
+    event.listen(db.engine().sync_engine, "before_cursor_execute", capture)
+    await db.list_sites(page=2)
+    await db.count_sites()
+    event.remove(db.engine().sync_engine, "before_cursor_execute", capture)
+
+    async with db.engine().connect() as conn:
+        for statement, parameters in statements:
+            if "FROM sites" not in statement:
+                continue  # 数总数只读计数器，不碰网站表
+            for value in parameters:
+                statement = statement.replace("?", repr(str(value)), 1)
+            plan = " ".join(row[-1] for row in await conn.execute(text("EXPLAIN QUERY PLAN " + statement)))
+            assert "USING INDEX ix_sites_last_seen_at" in plan, (statement, plan)
+            assert "TEMP B-TREE" not in plan, (statement, plan)
+
+
+async def test_search_counts_matches_and_fetches_the_page_in_separate_statements(temp_db):
+    # 合成一条语句（count(*) OVER ()）时，数据库要先把所有命中的行写进临时文件才能算出总数：
+    # 1000 万个网站全部命中时实测临时文件涨到 894 MB。分成两条语句，各扫各的，不产生中间文件。
+    statements = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(db.engine().sync_engine, "before_cursor_execute", capture)
+    await db.list_sites(search="ite")
+    event.remove(db.engine().sync_engine, "before_cursor_execute", capture)
+
+    searched = [statement for statement in statements if "FROM sites" in statement]
+    assert len(searched) == 2
+    assert all("OVER" not in statement for statement in searched)
 
 
 async def test_invalid_day_is_treated_as_empty(temp_db):

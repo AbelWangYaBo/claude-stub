@@ -61,5 +61,6 @@ async def test_upgrading_an_existing_database_keeps_its_data_and_backfills_check
         assert (sites["astral.sh"]["check_count"], sites["astral.sh"]["blocked"]) == (2, False)
         assert (sites["docs.python.org"]["check_count"], sites["docs.python.org"]["blocked"]) == (1, True)
         assert (await db.list_requests("2026-12-03"))[0] == 3
+        assert await db.count_sites() == (2, 1)  # 计数器按原有数据回填
     finally:
         await db.dispose()

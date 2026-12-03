@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_PLAN = Path(__file__).with_name("2026-12-03-claude-official-stub.md")
 HEADER = re.compile(r"\*\*产出代码\*\* `([^`]+)`\n\n(`{3,})[a-z]*\n")
-LANGUAGES = {"py": "python", "html": "html", "md": "markdown", "toml": "toml"}
+LANGUAGES = {"py": "python", "html": "html", "md": "markdown", "toml": "toml", "yml": "yaml"}
 
 
 def fence_for(body: str) -> str:

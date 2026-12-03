@@ -788,8 +788,18 @@
   }
 
   // 网站列表一次只取一页，网站再多也不会把浏览器拖慢。标题区的两个数字是全部网站的总数。
+  // 搜索要把全部主机名扫一遍，网站多的时候一次要好几秒。所以只认最后一次请求的结果：先发后到的旧结果不显示。
+  let sitesRequest = 0;
+
   async function loadSites() {
+    const request = ++sitesRequest;
+    if (state.query) {
+      $("site-count").textContent = "搜索中…";
+    }
     const data = await api(`/api/sites?search=${encodeURIComponent(state.query)}&page=${state.sitesPage}`);
+    if (request !== sitesRequest) {
+      return;
+    }
     $("t-sites").textContent = data.site_total;
     $("t-blocked").textContent = data.blocked_total;
     $("t-blocked").classList.toggle("alert", data.blocked_total > 0);

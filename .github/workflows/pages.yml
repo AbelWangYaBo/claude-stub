@@ -1,0 +1,42 @@
+# 文档站：把 README.md 和 docs/qa.md 渲染成静态网页，发布到 GitHub Pages。
+# 每次推送到 main 都重新生成。生成的命令和本地一样：uv run python -m claude_stub.docs_site
+name: 文档站
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# 发布 Pages 需要这两个权限。
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 同一时间只发布一次，新的发布开始时取消还没完成的旧发布。
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv sync --frozen
+      - run: uv run python -m claude_stub.docs_site
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

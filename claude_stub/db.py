@@ -3,9 +3,11 @@
 表结构由 Alembic 管理（部署时执行 `uv run alembic upgrade head`），这里只有模型和读写函数。
 """
 import datetime as dt
+import re
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, DateTime, Integer, Text, event, func, select, text
+from sqlalchemy import DDL, JSON, Boolean, DateTime, Integer, Text, event, func, select, text
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -13,6 +15,29 @@ from claude_stub.config import DB_PATH
 
 # 网站列表每页的条数。请求日志每页的条数见 config.PAGE_SIZE。
 SITES_PAGE_SIZE = 100
+
+# 网站数量记在 counters 表里，由下面的触发器自动增减。数网站时不用扫描整张表，
+# 几百万、几千万个网站也是常数时间。无论是服务写的，还是用 sqlite3 手工改的，计数器都跟着变。
+SITES_TOTAL = "sites_total"
+SITES_BLOCKED = "sites_blocked"
+SITE_COUNTER_SEED = f"INSERT OR IGNORE INTO counters (name, value) VALUES ('{SITES_TOTAL}', 0), ('{SITES_BLOCKED}', 0)"
+SITE_COUNTER_TRIGGERS = (
+    "CREATE TRIGGER IF NOT EXISTS sites_count_after_insert AFTER INSERT ON sites BEGIN "
+    f"UPDATE counters SET value = value + 1 WHERE name = '{SITES_TOTAL}'; "
+    f"UPDATE counters SET value = value + (CASE WHEN NEW.blocked THEN 1 ELSE 0 END) WHERE name = '{SITES_BLOCKED}'; "
+    "END",
+    "CREATE TRIGGER IF NOT EXISTS sites_count_after_update AFTER UPDATE OF blocked ON sites "
+    "WHEN NEW.blocked IS NOT OLD.blocked BEGIN "
+    f"UPDATE counters SET value = value + (CASE WHEN NEW.blocked THEN 1 ELSE -1 END) WHERE name = '{SITES_BLOCKED}'; "
+    "END",
+    "CREATE TRIGGER IF NOT EXISTS sites_count_after_delete AFTER DELETE ON sites BEGIN "
+    f"UPDATE counters SET value = value - 1 WHERE name = '{SITES_TOTAL}'; "
+    f"UPDATE counters SET value = value - (CASE WHEN OLD.blocked THEN 1 ELSE 0 END) WHERE name = '{SITES_BLOCKED}'; "
+    "END",
+)
+SITE_COUNTER_TRIGGER_NAMES = tuple(
+    re.search(r"CREATE TRIGGER IF NOT EXISTS (\w+)", trigger).group(1) for trigger in SITE_COUNTER_TRIGGERS
+)
 
 SUMMARY_FIELDS = (
     "id",
@@ -44,11 +69,13 @@ class Site(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     host: Mapped[str] = mapped_column(Text, unique=True)
-    blocked: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("0"))
-    # 被预检查询过的累计次数。存在网站自己身上，读取时不用去数请求表，请求记录清理后也不会丢。
+    # blocked 上有索引：数“被拦截的网站有几个”时只走被拦截的那几条，网站再多也很快。
+    blocked: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("0"), index=True)
+    # 被预检查询过的累计次数。存在网站自己身上，读取时不用去数请求表，请求记录归档后也不会丢。
     check_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     first_seen_at: Mapped[dt.datetime] = mapped_column(DateTime)
-    last_seen_at: Mapped[dt.datetime] = mapped_column(DateTime)
+    # last_seen_at 上有索引：网站列表按“最近发现”倒序分页，不用每次把整张表排一遍。
+    last_seen_at: Mapped[dt.datetime] = mapped_column(DateTime, index=True)
 
 
 class RequestRecord(Base):
@@ -76,6 +103,21 @@ class RequestRecord(Base):
     resp_bytes: Mapped[int | None] = mapped_column(Integer)
     duration_ms: Mapped[int | None] = mapped_column(Integer)
     error: Mapped[str | None] = mapped_column(Text)
+
+
+class Counter(Base):
+    """网站数量的计数器。行里的值由 sites 表上的触发器维护，不在这里手工改。"""
+
+    __tablename__ = "counters"
+
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+
+
+# 建表时顺带放入计数器的两行，并挂上维护它们的触发器。
+event.listen(Counter.__table__, "after_create", DDL(SITE_COUNTER_SEED))
+for _trigger in SITE_COUNTER_TRIGGERS:
+    event.listen(Site.__table__, "after_create", DDL(_trigger))
 
 
 _engine: AsyncEngine | None = None
@@ -132,8 +174,9 @@ async def schema_matches_models() -> list[str]:
     """只读检查：数据库里的表、列、索引和模型一致。返回不一致的地方，空列表表示一致。"""
     problems = []
     async with sessions()() as session:
-        index_names = {
-            row[0] for row in await session.execute(text("SELECT name FROM sqlite_master WHERE type = 'index'"))
+        object_names = {
+            kind: {row[0] for row in await session.execute(text(f"SELECT name FROM sqlite_master WHERE type = '{kind}'"))}
+            for kind in ("table", "index", "trigger")
         }
         for table in Base.metadata.sorted_tables:
             columns = [row[1] for row in await session.execute(text(f"PRAGMA table_info({table.name})"))]
@@ -144,7 +187,18 @@ async def schema_matches_models() -> list[str]:
             if missing:
                 problems.append(f"表 {table.name} 缺少列 {', '.join(missing)}")
             problems += [
-                f"表 {table.name} 缺少索引 {index.name}" for index in table.indexes if index.name not in index_names
+                f"表 {table.name} 缺少索引 {index.name}"
+                for index in table.indexes
+                if index.name not in object_names["index"]
+            ]
+        # 计数器的两行和维护它们的触发器不在模型里，单独核对。
+        problems += [
+            f"缺少触发器 {name}" for name in SITE_COUNTER_TRIGGER_NAMES if name not in object_names["trigger"]
+        ]
+        if "counters" in object_names["table"]:
+            counter_rows = {row[0] for row in await session.execute(text("SELECT name FROM counters"))}
+            problems += [
+                f"表 counters 缺少行 {name}" for name in (SITES_TOTAL, SITES_BLOCKED) if name not in counter_rows
             ]
     return problems
 
@@ -168,14 +222,24 @@ async def _find_or_new_site(session: AsyncSession, host: str, now: dt.datetime) 
 
 
 async def touch_site(host: str) -> Site:
-    """记一次预检：网站不存在就新建（默认放行），存在则累加被查询次数并更新最近发现时间。"""
+    """记一次预检：网站不存在就新建（默认放行），存在则累加被查询次数并更新最近发现时间。
+
+    新建和累加是同一条 UPSERT 语句。同一个新网站的多个预检同时到达时，不会出现两个请求都判断
+    “还没有这个网站”、其中一个插入时撞上唯一约束的情况。
+    """
     now = dt.datetime.now()
+    statement = (
+        sqlite_insert(Site)
+        .values(host=host, first_seen_at=now, last_seen_at=now, check_count=1)
+        .on_conflict_do_update(
+            index_elements=[Site.host],
+            set_={"last_seen_at": now, "check_count": Site.check_count + 1},
+        )
+    )
     async with sessions()() as session:
-        site = await _find_or_new_site(session, host, now)
-        site.last_seen_at = now
-        site.check_count += 1
+        await session.execute(statement)
         await session.commit()
-        return site
+        return (await session.execute(select(Site).where(Site.host == host))).scalar_one()
 
 
 async def set_blocked(host: str, blocked: bool) -> dict[str, Any]:
@@ -228,26 +292,38 @@ async def daily_stats(day: str) -> dict[str, Any]:
 
 
 async def list_sites(search: str = "", page: int = 1, page_size: int = SITES_PAGE_SIZE) -> tuple[int, list[dict[str, Any]]]:
-    """网站列表，最近发现降序，分页。返回（总数，本页的网站）。"""
-    conditions = [Site.host.contains(search)] if search else []
+    """网站列表，最近发现降序，分页。返回（总数，本页的网站）。
+
+    不带搜索时，总数读计数器，不碰网站表。
+    带搜索时只能把主机名扫一遍，网站多的时候一次要好几秒。数总数和取本页是两条语句，各扫各的。
+    不合成一条：合成之后数据库要先把所有命中的行攒进临时文件才能算出总数，命中的行越多越占磁盘。
+    """
+    window = (page - 1) * page_size
+    ordered = select(Site).order_by(Site.last_seen_at.desc(), Site.id.desc())
     async with sessions()() as session:
-        total = await session.scalar(select(func.count()).select_from(Site).where(*conditions)) or 0
-        rows = await session.execute(
-            select(Site)
-            .where(*conditions)
-            .order_by(Site.last_seen_at.desc(), Site.host)
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-        return total, [site_summary(site) for site in rows.scalars()]
+        if search:
+            matching = Site.host.contains(search)
+            total = await session.scalar(select(func.count()).where(matching)) or 0
+            sites = (await session.execute(ordered.where(matching).offset(window).limit(page_size))).scalars()
+        else:
+            total, _ = await _site_counters(session)
+            sites = (await session.execute(ordered.offset(window).limit(page_size))).scalars()
+        return total, [site_summary(site) for site in sites]
+
+
+async def _site_counters(session: AsyncSession) -> tuple[int, int]:
+    values = dict(
+        (
+            await session.execute(select(Counter.name, Counter.value).where(Counter.name.in_((SITES_TOTAL, SITES_BLOCKED))))
+        ).all()
+    )
+    return values.get(SITES_TOTAL, 0), values.get(SITES_BLOCKED, 0)
 
 
 async def count_sites() -> tuple[int, int]:
-    """全部网站的总数，和其中被拦截的数量。不受搜索条件影响。"""
+    """全部网站的总数，和其中被拦截的数量。读的是自动维护的计数器，网站再多都是常数时间。"""
     async with sessions()() as session:
-        total = await session.scalar(select(func.count()).select_from(Site)) or 0
-        blocked = await session.scalar(select(func.count()).select_from(Site).where(Site.blocked)) or 0
-    return total, blocked
+        return await _site_counters(session)
 
 
 def _on_day(start: dt.datetime, end: dt.datetime) -> tuple:

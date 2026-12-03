@@ -27,12 +27,14 @@
 | `claude_stub/console.py` | 39333 端口的 FastAPI 应用：JSON 接口和网页 |
 | `claude_stub/static/index.html` | 账本页。三个页面共用的样式也写在这里 |
 | `claude_stub/pages.py` | 控制台的文档页面：把 `README.md` 和 `docs/qa.md` 渲染成网页 |
+| `claude_stub/docs_site.py` | 文档站：把 `README.md` 和 `docs/qa.md` 渲染成静态网页，发布到 GitHub Pages |
 | `docs/qa.md` | 常见问题 |
-| `claude_stub/maintenance.py` | 后台维护：请求记录的数量上限 |
+| `claude_stub/maintenance.py` | 后台维护：把保留窗口之外的请求记录按年归档 |
 | `claude_stub/logging_setup.py` | 日志配置 |
 | `claude_stub/server.py` | 绑定 443 套接字，组装两个 uvicorn 服务 |
 | `claude_stub/__main__.py` | 启动入口 |
 | `alembic/env.py`、`alembic/versions/*` | 表结构迁移 |
+| `.github/workflows/pages.yml` | 推送后生成并发布文档站 |
 
 ---
 
@@ -85,12 +87,16 @@ CONSOLE_HOST = "127.0.0.1"
 CONSOLE_PORT = 39333
 
 DB_PATH = DATA_DIR / "claude_stub.db"
+# 保留窗口之外的请求记录按年归档到这里，每个年份一个文件。
+ARCHIVE_DIR = DATA_DIR / "archive"
 CERT_DIR = DATA_DIR / "certs"
 STATIC_DIR = Path(__file__).parent / "static"
 
-# 控制台“使用说明”“常见问题”两个页面渲染的就是这两个文件，内容只有文件里的一份。
+# 控制台“使用说明”“常见问题”两个页面渲染的就是这两个文件，GitHub Pages 文档站也是，内容只有文件里的一份。
 README_PATH = ROOT_DIR / "README.md"
 QA_PATH = ROOT_DIR / "docs" / "qa.md"
+# 文档站生成的网页放在这里，由 .github/workflows/pages.yml 发布。不进仓库。
+SITE_DIR = ROOT_DIR / "_site"
 
 # 唯一已配置的规则：WebFetch 抓取网页前的域名预检。
 DOMAIN_INFO_PATH = "/api/web/domain_info"
@@ -165,6 +171,7 @@ def record(**overrides):
 **产出代码** `claude_stub/tests/test_db.py`
 
 ```python
+import asyncio
 import datetime as dt
 
 from sqlalchemy import event, text
@@ -209,16 +216,77 @@ async def test_list_sites_is_paginated_newest_first(temp_db):
     assert len(second) == 150 - db.SITES_PAGE_SIZE
     assert not {s["host"] for s in first} & {s["host"] for s in second}
     assert first[0]["host"] == "site149.example"
-    assert len(hits) == 10
+    total_hits, hits = await db.list_sites(search="site12")
+    assert total_hits == 10 and len(hits) == 10
+    assert await db.list_sites(search="no-such-host") == (0, [])
 
 
-async def test_site_totals_count_every_site_not_just_one_page(temp_db):
+async def test_site_totals_follow_inserts_toggles_and_deletes_even_outside_the_service(temp_db):
     for i in range(5):
         await db.touch_site(f"site{i}.example")
     await db.set_blocked("site0.example", True)
-    await db.set_blocked("site1.example", True)
+    assert await db.count_sites() == (5, 1)
 
-    assert await db.count_sites() == (5, 2)
+    async with db.engine().begin() as connection:  # 绕过服务，直接用 SQL 改表
+        await connection.execute(
+            text(
+                "INSERT INTO sites (host, blocked, first_seen_at, last_seen_at) "
+                "VALUES ('manual.example', 1, '2026-01-01 00:00:00.000000', '2026-01-01 00:00:00.000000')"
+            )
+        )
+        await connection.execute(text("UPDATE sites SET blocked = 1 WHERE host = 'site1.example'"))
+        await connection.execute(text("UPDATE sites SET blocked = 0 WHERE host = 'site0.example'"))
+        await connection.execute(text("DELETE FROM sites WHERE host = 'site2.example'"))
+
+    assert await db.count_sites() == (5, 2)  # 5 个减 1 加 1；被拦截的是 site1 和 manual
+
+
+async def test_parallel_checks_of_a_new_site_are_all_counted_without_errors(temp_db):
+    # Claude Code 在同一轮里并行抓同一个新域名下的几个网址时，对这个域名的预检会同时到达。
+    results = await asyncio.gather(*(db.touch_site("new.example") for _ in range(20)), return_exceptions=True)
+
+    assert [result for result in results if isinstance(result, BaseException)] == []
+    total, sites = await db.list_sites()
+    assert (total, sites[0]["host"], sites[0]["check_count"]) == (1, "new.example", 20)
+
+
+async def test_site_list_and_totals_use_indexes_instead_of_sorting_or_scanning_every_row(temp_db):
+    statements = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        statements.append((statement, parameters))
+
+    event.listen(db.engine().sync_engine, "before_cursor_execute", capture)
+    await db.list_sites(page=2)
+    await db.count_sites()
+    event.remove(db.engine().sync_engine, "before_cursor_execute", capture)
+
+    async with db.engine().connect() as conn:
+        for statement, parameters in statements:
+            if "FROM sites" not in statement:
+                continue  # 数总数只读计数器，不碰网站表
+            for value in parameters:
+                statement = statement.replace("?", repr(str(value)), 1)
+            plan = " ".join(row[-1] for row in await conn.execute(text("EXPLAIN QUERY PLAN " + statement)))
+            assert "USING INDEX ix_sites_last_seen_at" in plan, (statement, plan)
+            assert "TEMP B-TREE" not in plan, (statement, plan)
+
+
+async def test_search_counts_matches_and_fetches_the_page_in_separate_statements(temp_db):
+    # 合成一条语句（count(*) OVER ()）时，数据库要先把所有命中的行写进临时文件才能算出总数：
+    # 1000 万个网站全部命中时实测临时文件涨到 894 MB。分成两条语句，各扫各的，不产生中间文件。
+    statements = []
+
+    def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(db.engine().sync_engine, "before_cursor_execute", capture)
+    await db.list_sites(search="ite")
+    event.remove(db.engine().sync_engine, "before_cursor_execute", capture)
+
+    searched = [statement for statement in statements if "FROM sites" in statement]
+    assert len(searched) == 2
+    assert all("OVER" not in statement for statement in searched)
 
 
 async def test_invalid_day_is_treated_as_empty(temp_db):
@@ -334,9 +402,11 @@ async def test_get_request_returns_full_record_or_none(temp_db):
 表结构由 Alembic 管理（部署时执行 `uv run alembic upgrade head`），这里只有模型和读写函数。
 """
 import datetime as dt
+import re
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, DateTime, Integer, Text, event, func, select, text
+from sqlalchemy import DDL, JSON, Boolean, DateTime, Integer, Text, event, func, select, text
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -344,6 +414,29 @@ from claude_stub.config import DB_PATH
 
 # 网站列表每页的条数。请求日志每页的条数见 config.PAGE_SIZE。
 SITES_PAGE_SIZE = 100
+
+# 网站数量记在 counters 表里，由下面的触发器自动增减。数网站时不用扫描整张表，
+# 几百万、几千万个网站也是常数时间。无论是服务写的，还是用 sqlite3 手工改的，计数器都跟着变。
+SITES_TOTAL = "sites_total"
+SITES_BLOCKED = "sites_blocked"
+SITE_COUNTER_SEED = f"INSERT OR IGNORE INTO counters (name, value) VALUES ('{SITES_TOTAL}', 0), ('{SITES_BLOCKED}', 0)"
+SITE_COUNTER_TRIGGERS = (
+    "CREATE TRIGGER IF NOT EXISTS sites_count_after_insert AFTER INSERT ON sites BEGIN "
+    f"UPDATE counters SET value = value + 1 WHERE name = '{SITES_TOTAL}'; "
+    f"UPDATE counters SET value = value + (CASE WHEN NEW.blocked THEN 1 ELSE 0 END) WHERE name = '{SITES_BLOCKED}'; "
+    "END",
+    "CREATE TRIGGER IF NOT EXISTS sites_count_after_update AFTER UPDATE OF blocked ON sites "
+    "WHEN NEW.blocked IS NOT OLD.blocked BEGIN "
+    f"UPDATE counters SET value = value + (CASE WHEN NEW.blocked THEN 1 ELSE -1 END) WHERE name = '{SITES_BLOCKED}'; "
+    "END",
+    "CREATE TRIGGER IF NOT EXISTS sites_count_after_delete AFTER DELETE ON sites BEGIN "
+    f"UPDATE counters SET value = value - 1 WHERE name = '{SITES_TOTAL}'; "
+    f"UPDATE counters SET value = value - (CASE WHEN OLD.blocked THEN 1 ELSE 0 END) WHERE name = '{SITES_BLOCKED}'; "
+    "END",
+)
+SITE_COUNTER_TRIGGER_NAMES = tuple(
+    re.search(r"CREATE TRIGGER IF NOT EXISTS (\w+)", trigger).group(1) for trigger in SITE_COUNTER_TRIGGERS
+)
 
 SUMMARY_FIELDS = (
     "id",
@@ -375,11 +468,13 @@ class Site(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     host: Mapped[str] = mapped_column(Text, unique=True)
-    blocked: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("0"))
-    # 被预检查询过的累计次数。存在网站自己身上，读取时不用去数请求表，请求记录清理后也不会丢。
+    # blocked 上有索引：数“被拦截的网站有几个”时只走被拦截的那几条，网站再多也很快。
+    blocked: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("0"), index=True)
+    # 被预检查询过的累计次数。存在网站自己身上，读取时不用去数请求表，请求记录归档后也不会丢。
     check_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     first_seen_at: Mapped[dt.datetime] = mapped_column(DateTime)
-    last_seen_at: Mapped[dt.datetime] = mapped_column(DateTime)
+    # last_seen_at 上有索引：网站列表按“最近发现”倒序分页，不用每次把整张表排一遍。
+    last_seen_at: Mapped[dt.datetime] = mapped_column(DateTime, index=True)
 
 
 class RequestRecord(Base):
@@ -407,6 +502,21 @@ class RequestRecord(Base):
     resp_bytes: Mapped[int | None] = mapped_column(Integer)
     duration_ms: Mapped[int | None] = mapped_column(Integer)
     error: Mapped[str | None] = mapped_column(Text)
+
+
+class Counter(Base):
+    """网站数量的计数器。行里的值由 sites 表上的触发器维护，不在这里手工改。"""
+
+    __tablename__ = "counters"
+
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+
+
+# 建表时顺带放入计数器的两行，并挂上维护它们的触发器。
+event.listen(Counter.__table__, "after_create", DDL(SITE_COUNTER_SEED))
+for _trigger in SITE_COUNTER_TRIGGERS:
+    event.listen(Site.__table__, "after_create", DDL(_trigger))
 
 
 _engine: AsyncEngine | None = None
@@ -463,8 +573,9 @@ async def schema_matches_models() -> list[str]:
     """只读检查：数据库里的表、列、索引和模型一致。返回不一致的地方，空列表表示一致。"""
     problems = []
     async with sessions()() as session:
-        index_names = {
-            row[0] for row in await session.execute(text("SELECT name FROM sqlite_master WHERE type = 'index'"))
+        object_names = {
+            kind: {row[0] for row in await session.execute(text(f"SELECT name FROM sqlite_master WHERE type = '{kind}'"))}
+            for kind in ("table", "index", "trigger")
         }
         for table in Base.metadata.sorted_tables:
             columns = [row[1] for row in await session.execute(text(f"PRAGMA table_info({table.name})"))]
@@ -475,7 +586,18 @@ async def schema_matches_models() -> list[str]:
             if missing:
                 problems.append(f"表 {table.name} 缺少列 {', '.join(missing)}")
             problems += [
-                f"表 {table.name} 缺少索引 {index.name}" for index in table.indexes if index.name not in index_names
+                f"表 {table.name} 缺少索引 {index.name}"
+                for index in table.indexes
+                if index.name not in object_names["index"]
+            ]
+        # 计数器的两行和维护它们的触发器不在模型里，单独核对。
+        problems += [
+            f"缺少触发器 {name}" for name in SITE_COUNTER_TRIGGER_NAMES if name not in object_names["trigger"]
+        ]
+        if "counters" in object_names["table"]:
+            counter_rows = {row[0] for row in await session.execute(text("SELECT name FROM counters"))}
+            problems += [
+                f"表 counters 缺少行 {name}" for name in (SITES_TOTAL, SITES_BLOCKED) if name not in counter_rows
             ]
     return problems
 
@@ -499,14 +621,24 @@ async def _find_or_new_site(session: AsyncSession, host: str, now: dt.datetime) 
 
 
 async def touch_site(host: str) -> Site:
-    """记一次预检：网站不存在就新建（默认放行），存在则累加被查询次数并更新最近发现时间。"""
+    """记一次预检：网站不存在就新建（默认放行），存在则累加被查询次数并更新最近发现时间。
+
+    新建和累加是同一条 UPSERT 语句。同一个新网站的多个预检同时到达时，不会出现两个请求都判断
+    “还没有这个网站”、其中一个插入时撞上唯一约束的情况。
+    """
     now = dt.datetime.now()
+    statement = (
+        sqlite_insert(Site)
+        .values(host=host, first_seen_at=now, last_seen_at=now, check_count=1)
+        .on_conflict_do_update(
+            index_elements=[Site.host],
+            set_={"last_seen_at": now, "check_count": Site.check_count + 1},
+        )
+    )
     async with sessions()() as session:
-        site = await _find_or_new_site(session, host, now)
-        site.last_seen_at = now
-        site.check_count += 1
+        await session.execute(statement)
         await session.commit()
-        return site
+        return (await session.execute(select(Site).where(Site.host == host))).scalar_one()
 
 
 async def set_blocked(host: str, blocked: bool) -> dict[str, Any]:
@@ -559,26 +691,38 @@ async def daily_stats(day: str) -> dict[str, Any]:
 
 
 async def list_sites(search: str = "", page: int = 1, page_size: int = SITES_PAGE_SIZE) -> tuple[int, list[dict[str, Any]]]:
-    """网站列表，最近发现降序，分页。返回（总数，本页的网站）。"""
-    conditions = [Site.host.contains(search)] if search else []
+    """网站列表，最近发现降序，分页。返回（总数，本页的网站）。
+
+    不带搜索时，总数读计数器，不碰网站表。
+    带搜索时只能把主机名扫一遍，网站多的时候一次要好几秒。数总数和取本页是两条语句，各扫各的。
+    不合成一条：合成之后数据库要先把所有命中的行攒进临时文件才能算出总数，命中的行越多越占磁盘。
+    """
+    window = (page - 1) * page_size
+    ordered = select(Site).order_by(Site.last_seen_at.desc(), Site.id.desc())
     async with sessions()() as session:
-        total = await session.scalar(select(func.count()).select_from(Site).where(*conditions)) or 0
-        rows = await session.execute(
-            select(Site)
-            .where(*conditions)
-            .order_by(Site.last_seen_at.desc(), Site.host)
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-        return total, [site_summary(site) for site in rows.scalars()]
+        if search:
+            matching = Site.host.contains(search)
+            total = await session.scalar(select(func.count()).where(matching)) or 0
+            sites = (await session.execute(ordered.where(matching).offset(window).limit(page_size))).scalars()
+        else:
+            total, _ = await _site_counters(session)
+            sites = (await session.execute(ordered.offset(window).limit(page_size))).scalars()
+        return total, [site_summary(site) for site in sites]
+
+
+async def _site_counters(session: AsyncSession) -> tuple[int, int]:
+    values = dict(
+        (
+            await session.execute(select(Counter.name, Counter.value).where(Counter.name.in_((SITES_TOTAL, SITES_BLOCKED))))
+        ).all()
+    )
+    return values.get(SITES_TOTAL, 0), values.get(SITES_BLOCKED, 0)
 
 
 async def count_sites() -> tuple[int, int]:
-    """全部网站的总数，和其中被拦截的数量。不受搜索条件影响。"""
+    """全部网站的总数，和其中被拦截的数量。读的是自动维护的计数器，网站再多都是常数时间。"""
     async with sessions()() as session:
-        total = await session.scalar(select(func.count()).select_from(Site)) or 0
-        blocked = await session.scalar(select(func.count()).select_from(Site).where(Site.blocked)) or 0
-    return total, blocked
+        return await _site_counters(session)
 
 
 def _on_day(start: dt.datetime, end: dt.datetime) -> tuple:
@@ -2032,8 +2176,18 @@ async def request_detail(request_id: int) -> dict[str, Any]:
   }
 
   // 网站列表一次只取一页，网站再多也不会把浏览器拖慢。标题区的两个数字是全部网站的总数。
+  // 搜索要把全部主机名扫一遍，网站多的时候一次要好几秒。所以只认最后一次请求的结果：先发后到的旧结果不显示。
+  let sitesRequest = 0;
+
   async function loadSites() {
+    const request = ++sitesRequest;
+    if (state.query) {
+      $("site-count").textContent = "搜索中…";
+    }
     const data = await api(`/api/sites?search=${encodeURIComponent(state.query)}&page=${state.sitesPage}`);
+    if (request !== sitesRequest) {
+      return;
+    }
     $("t-sites").textContent = data.site_total;
     $("t-blocked").textContent = data.blocked_total;
     $("t-blocked").classList.toggle("alert", data.blocked_total > 0);
@@ -2431,7 +2585,7 @@ if __name__ == "__main__":
 
 本机自用的工具：Claude Code 发往 `api.anthropic.com` 的请求由本机应答，并完整入库。
 
-原理和常见问题在 `docs/qa.md`。控制台里的“使用说明”“常见问题”两个页面渲染的就是本文件和它，内容只有文件里这一份。设计文档在 `docs/superpowers/specs/2026-12-02-claude-official-stub-design.md`。
+原理和常见问题在 `docs/qa.md`。控制台里的“使用说明”“常见问题”两个页面，以及 GitHub Pages 上的文档站，渲染的都是本文件和它，内容只有文件里这一份。文档站在 <https://abelwangyabo.github.io/claude-stub/>。设计文档在 `docs/superpowers/specs/2026-12-02-claude-official-stub-design.md`。
 
 下文里的 `<项目路径>` 指这个项目所在的目录。
 
@@ -2477,13 +2631,16 @@ Unable to verify if domain astral.sh is safe to fetch. This may be due to networ
 | 会出问题的地方 | 做法 |
 |---|---|
 | 证书过期 | CA 有效期 40 年，叶证书 35 年，叶证书每次启动重新签发。CA 的剩余有效期不够时，启动时自动换一个新的，旧的留在信任文件里，已有的 Claude Code 会话不用重开 |
-| 请求记录越积越多 | 最多保留 100 万条，见 `REQUESTS_KEEP`。后台每 6 小时检查一次，超出部分从最旧的删起，每批 5000 条 |
+| 请求记录越积越多 | 主库只保留最近两年，更早的按年归档成独立文件。后台每 6 小时检查一次。某一年的记录在它结束两年后的 1 月 1 日归档，第一次是 2028-01-01 |
 | 数据越多查询越慢 | `ts` 和 `domain` 上有索引，按天的查询用时间范围条件，能走上索引 |
-| 网站列表一次全部返回 | 每页 100 条，见 `SITES_PAGE_SIZE` |
+| 网站多了列表变慢 | 网站全部保留在一张表里，不分表，也没有数量上限。`last_seen_at` 和 `blocked` 上有索引，列表按“最近发现”分页，每页 `100` 条，见 `SITES_PAGE_SIZE` |
+| 数网站总数要扫整张表 | 总数和被拦截数记在 `counters` 表里，由触发器自动增减。读一个数是常数时间 |
+| 网站多了搜索变慢 | 搜索要把全部主机名扫一遍，躲不掉。网站到千万个时一次要几秒到十几秒，等待期间页面显示“搜索中…”，先发后到的旧结果不会覆盖新结果 |
+| 统计越来越慢 | 只统计主库里的记录，也就是最近两年 |
 | 升级后数据库结构还是旧的 | 启动时核对表、列、索引。和代码不一致就拒绝启动，并提示执行升级命令 |
 | 日志文件越积越多 | 按天轮转，保留 3 年 |
 
-2026-12-03 用 100 万条请求（就是保留上限）和 5000 个网站实测：
+2026-12-03 用 100 万条请求和 5000 个网站实测：
 
 | 操作 | 耗时 |
 |---|---|
@@ -2492,9 +2649,24 @@ Unable to verify if domain astral.sh is safe to fetch. This may be due to networ
 | 请求日志第 200 页 | 1.1 毫秒 |
 | 按天列表 | 120 毫秒 |
 | 网站列表一页、搜索、切换拦截 | 各约 1 毫秒 |
-| 清理 80 万条超出上限的记录 | 44 秒，分批在后台进行 |
+| 把一整年的 60 万条归档 | 5.3 秒，在后台进行 |
 
-清理之后数据库文件不会变小，空出来的空间会被新记录复用，所以文件大小不会超过上限对应的大小。在上限处文件是 324 MB。
+归档之后主库文件不会变小，空出来的空间会被新记录复用，所以主库的大小不会超过两年的数据量。100 万条时主库是 324 MB。
+
+同一天用 1000 万个网站实测，机器空闲时：
+
+| 操作 | 耗时 |
+|---|---|
+| 网站列表第 1 页，含总数 | 6 毫秒 |
+| 网站列表第 2 页 | 1 毫秒 |
+| 统计网站总数和被拦截数 | 0.4 毫秒 |
+| 预检时记下网站（已有的网站 / 新网站） | 7.5 / 2.1 毫秒 |
+| 切换拦截 | 3.2 毫秒 |
+| 网站列表最后一页，第 10 万页 | 3.3 秒 |
+| 搜索，命中全部 1000 万个 | 7 秒 |
+| 搜索，命中 1 个 | 10.5 秒 |
+
+机器忙的时候（平均负载 5 左右）重测，搜索 10 到 23 秒，最后一页 9 秒。两种情况下结果都和直接用 SQL 查出来的一致，没有报错。
 
 ## 首次使用
 
@@ -2570,7 +2742,7 @@ Claude Code 需要这个环境变量才会信任本机证书：NODE_EXTRA_CA_CER
 | 按天 | 最近 30 天里有记录的日子，每天一行：日期、请求数、类型数。点一行，请求类型和请求日志切到那一天 |
 | 请求类型 | 所选日期里每种请求的次数和占比条 |
 | 请求日志 | 所选日期的记录：时间、类型、域名、结果、耗时。点一行展开完整的请求和返回。每页 `50` 条 |
-| 网站 | 出现过的主机：查询次数、首次发现、最近发现、放行或拦截的开关。可以按主机名搜索。每页 `100` 条，超过一页时出现翻页 |
+| 网站 | 出现过的主机：查询次数、首次发现、最近发现、放行或拦截的开关。可以按主机名搜索，等待期间显示“搜索中…”。每页 `100` 条，超过一页时出现翻页 |
 
 “拦截”是什么意思、为什么同一个域名不会每次都出现，见 `docs/qa.md`。
 
@@ -2584,14 +2756,17 @@ Claude Code 需要这个环境变量才会信任本机证书：NODE_EXTRA_CA_CER
 | `claude_stub/stub.py` | 冒充官方域名的桩接口 |
 | `claude_stub/console.py` | 控制台的接口 |
 | `claude_stub/pages.py` | 控制台里的文档页面：把 Markdown 文件渲染成网页 |
+| `claude_stub/docs_site.py` | 文档站：把 `README.md` 和 `docs/qa.md` 渲染成静态网页，发布到 GitHub Pages |
 | `claude_stub/static/index.html` | 账本页。三个页面共用的样式也写在这里 |
 | `claude_stub/db.py` | 模型和读写函数 |
-| `claude_stub/maintenance.py` | 后台维护：请求记录的数量上限 |
+| `claude_stub/maintenance.py` | 后台维护：把保留窗口之外的请求记录按年归档 |
 | `claude_stub/certs.py` | 生成自签 CA 和叶证书 |
 | `claude_stub/logging_setup.py` | 日志配置 |
 | `claude_stub/tests/` | 测试 |
 | `alembic/`、`alembic.ini` | 表结构迁移 |
+| `.github/workflows/pages.yml` | 推送到 GitHub 后生成并发布文档站 |
 | `docs/qa.md` | 常见问题 |
+| `data/archive/` | 按年归档的请求记录，每个年份一个文件 |
 
 ## 配置项
 
@@ -2608,14 +2783,14 @@ Claude Code 需要这个环境变量才会信任本机证书：NODE_EXTRA_CA_CER
 | `DB_PATH` | `data/claude_stub.db` | 数据库文件 |
 | `CERT_DIR` | `data/certs` | 证书目录 |
 | `STATIC_DIR` | `claude_stub/static` | 网页文件目录 |
+| `SITE_DIR` | `_site` | 文档站生成的网页，不进仓库 |
 
 其它常量在各自的模块里：
 
 | 常量 | 值 | 位置 | 含义 |
 |---|---|---|---|
 | `SITES_PAGE_SIZE` | `100` | `claude_stub/db.py` | 网站列表每页条数 |
-| `REQUESTS_KEEP` | `1000000` | `claude_stub/maintenance.py` | 最多保留多少条请求记录 |
-| `PRUNE_BATCH` | `5000` | `claude_stub/maintenance.py` | 清理时每批删除的条数 |
+| `ARCHIVE_DIR` | `data/archive` | `claude_stub/config.py` | 归档文件所在的目录 |
 | `INTERVAL_SECONDS` | `21600` | `claude_stub/maintenance.py` | 后台维护的间隔，单位秒 |
 | `CA_DAYS` | `14600` | `claude_stub/certs.py` | CA 的有效期，单位天 |
 | `LEAF_DAYS` | `12775` | `claude_stub/certs.py` | 叶证书的有效期，单位天 |
@@ -2624,7 +2799,7 @@ Claude Code 需要这个环境变量才会信任本机证书：NODE_EXTRA_CA_CER
 
 ### `data/claude_stub.db`
 
-SQLite 文件，两张业务表：
+SQLite 文件，三张表：
 
 - `sites`：出现过的网站。列是 `id`、`host`、`blocked`、`check_count`、`first_seen_at`、`last_seen_at`。`blocked` 为 `1` 表示拦截。`check_count` 是被预检查询过的累计次数。
 - `requests`：到达桩接口的每个请求，连同回给它的响应。`domain` 是预检查询的主机名。`request_headers`、`request_body`、`response_headers`、`response_body` 是完整内容。`action` 是处理结果：
@@ -2636,15 +2811,23 @@ SQLite 文件，两张业务表：
 | `stub` | 命中规则但没有放行或拦截的结论：缺 `domain` 回 `400`，数据库故障回 `500` |
 | `not_configured` | 没有配置规则，回 `404` |
 
-`ts` 和 `domain` 上各有一个索引，名字是 `ix_requests_ts` 和 `ix_requests_domain`。
+`requests` 表上，`ts` 和 `domain` 各有一个索引：`ix_requests_ts`、`ix_requests_domain`。`sites` 表上，`host` 是唯一索引，`blocked` 和 `last_seen_at` 各有一个索引：`ix_sites_blocked`、`ix_sites_last_seen_at`。
+
+- `counters`：网站数量的计数器，两行。`sites_total` 是网站总数，`sites_blocked` 是其中被拦截的数量。它们由 `sites` 表上的三个触发器自动增减：往 `sites` 里插入或删除行、改 `blocked`，计数器都跟着变，手工用 SQL 改也一样。
 
 时间存本地时间。
 
-### 请求记录的保留上限
+### 请求记录的保留和归档
 
-`requests` 最多保留 `REQUESTS_KEEP` 条。后台维护每 `INTERVAL_SECONDS` 秒跑一次，超出上限时从最旧的删起，每次删 `PRUNE_BATCH` 条，分批进行，不会长时间占着数据库。删掉多少条会写进日志。
+主库里的 `requests` 只保留最近两年。以 2026 年为例，保留 2025-01-01 到现在的。
 
-网站的 `check_count` 存在 `sites` 表里，请求记录被清理后次数不会变。
+更早的记录按整年搬到 `ARCHIVE_DIR` 下，每个年份一个文件，比如 `requests-2024.db`。归档文件的表结构和主库的 `requests` 一样，用任何 SQLite 工具都能打开。
+
+搬移由后台维护完成，每 `INTERVAL_SECONDS` 秒检查一次。所以某一年的记录在它结束两年后的 1 月 1 日归档：2026 年的记录整个 2027 年都留在主库里，到 2028-01-01 这天归档到 `requests-2026.db`。记录从 2026 年 12 月开始记，所以这是第一次归档。先写归档，再删主库。重复执行是安全的：中途被打断，下一次会接着做完，不丢行，也不会重复。归档了哪些年份、各多少条会写进日志。
+
+控制台只显示主库里的记录，也就是最近两年。归档文件里的记录不在控制台里。
+
+网站的 `check_count` 存在 `sites` 表里，请求记录归档后次数不会变。网站没有数量上限，也不归档。
 
 ### `data/certs/`
 
@@ -2672,10 +2855,22 @@ CA 的剩余有效期不够再签一张完整有效期的叶证书时，启动�
 | `GET` | `/qa` | | 常见问题：渲染 `docs/qa.md` |
 | `GET` | `/api/days` | | 最近 30 天里有记录的日子：日期、请求数、类型数 |
 | `GET` | `/api/stats` | `date` | 某天的请求数和按类型的次数。`date` 缺省为当天 |
-| `GET` | `/api/sites` | `search`、`page` | 一页网站。`total` 是满足搜索条件的总数，`site_total` 和 `blocked_total` 是全部网站的总数和被拦截的数量。`search` 按主机名做不区分大小写的子串匹配 |
+| `GET` | `/api/sites` | `search`、`page` | 一页网站。`total` 是满足搜索条件的总数，`site_total` 和 `blocked_total` 是全部网站的总数和被拦截的数量。`search` 按主机名做不区分大小写的子串匹配，网站多时一次要几秒到十几秒 |
 | `PUT` | `/api/sites/{host}` | 请求体 `{"blocked":true}` | 设置是否拦截。网站不存在则新建 |
 | `GET` | `/api/requests` | `date`、`rtype`、`domain`、`page` | 请求日志，不含头和体 |
 | `GET` | `/api/requests/{request_id}` | | 单条请求的完整记录 |
+
+## 文档站
+
+GitHub Pages 上的文档站只有两个页面：本文件和 `docs/qa.md`，和控制台里的“使用说明”“常见问题”是同一套渲染和样式。没有账本：数据库和证书在 `data/` 下，不进仓库。
+
+每次推送到 `main` 分支，`.github/workflows/pages.yml` 执行下面这条命令并发布：
+
+```
+uv run python -m claude_stub.docs_site
+```
+
+本地执行同一条命令可以预览，网页生成在 `SITE_DIR`。
 
 ## 测试
 
@@ -2683,19 +2878,20 @@ CA 的剩余有效期不够再签一张完整有效期的叶证书时，启动�
 uv run pytest
 ```
 
-47 个用例，在 `claude_stub/tests/`：
+55 个用例，在 `claude_stub/tests/`：
 
 | 文件 | 个数 | 覆盖 |
 |---|---|---|
-| `test_db.py` | 12 | 网站的新建和更新、被查询次数、拦截开关、网站分页和总数、按类型汇总、按天列表、筛选和分页、按天查询走索引、结构和模型的核对 |
+| `test_db.py` | 15 | 网站的新建和更新、被查询次数、拦截开关、并行预检同一个新网站、网站分页和搜索、计数器跟着插入、切换和删除走、列表和总数走索引、搜索分两条语句、按类型汇总、按天列表、筛选和分页、按天查询走索引、结构和模型的核对 |
 | `test_certs.py` | 5 | CA 只生成一次、叶证书每次重新生成、私钥权限、叶证书由 CA 签发、证书覆盖 30 年、有效期不够的 CA 会被换掉 |
 | `test_stub.py` | 7 | 放行、拦截、缺 `domain`、未配置的路径、数据库故障 |
 | `test_console.py` | 4 | 首页、按天和按类型汇总、日志列表和详情、网站搜索、分页和拦截开关 |
 | `test_server.py` | 3 | 套接字限定在回环网卡；经真实 TLS 监听拿到应答，不信任 CA 的客户端被拒绝；后台维护随监听一起启动和停止 |
 | `test_main.py` | 2 | hosts 生效时不提醒，没生效时给出修复命令 |
 | `test_pages.py` | 5 | 文档页：两个页面的内容、页面间跳转、共用账本页的样式、表格渲染、原生 HTML 转义 |
-| `test_maintenance.py` | 7 | 只保留最新的记录、分批删除、低于上限不删、网站的被查询次数不受影响、按间隔重复、单轮失败不影响后续 |
+| `test_maintenance.py` | 10 | 保留窗口的起点、整年的记录搬到对应的归档文件、归档里的行完整可读、执行到一半被打断后重跑不丢不重、某年的记录在两年后的 1 月 1 日才归档、窗口内的记录不动、网站的被查询次数不受影响、按间隔重复、单轮失败不影响后续 |
 | `test_migrations.py` | 2 | 在临时数据库上真的跑迁移：全新库和带着数据的旧库 |
+| `test_docs_site.py` | 2 | 文档站：两个页面之间用相对路径互相链接、样式和控制台相同、没有账本 |
 
 测试用临时数据库和临时目录，不碰 `data/` 下的任何文件。
 
@@ -2710,8 +2906,10 @@ uv run pytest
 - TLS 链路：信任本机 CA 的请求拿到应答，不信任的被拒绝。
 - 真实的 Claude Code 完成 WebFetch，预检请求入库。拦截开关生效。
 - 把旧版本的数据库升级过来：原有的记录都在，被查询次数按请求记录回填。
-- 100 万条请求、5000 个网站下的查询耗时，见“长期运行”。
+- 100 万条请求、5000 个网站下的查询耗时，把一整年 60 万条归档的耗时，见“长期运行”。
+- 1000 万个网站：各项操作的耗时见“长期运行”。搜索的匹配数、每一页的内容、计数器里的总数和被拦截数，都和直接用 SQL 查出来的一致。
 - 浏览器里检查了账本页：两个列表的翻页、搜索、拦截开关、三个页面间的跳转、窄屏下没有横向溢出。
+- 搜索变慢时的表现：让一次搜索故意慢 1.5 秒，在它返回之前换一个搜索词。修复之前，慢的那次返回后把新结果覆盖成了旧结果；修复之后不再覆盖，等待期间显示“搜索中…”。
 ````
 
 
@@ -3074,9 +3272,19 @@ hosts 没生效。执行 `README.md` 首次使用第 1 步的两行命令，然�
 
 **问：用得久了，记录会不会越来越多、越来越慢？**
 
-不会越来越慢。请求记录最多保留 100 万条，后台每 6 小时检查一次，超出上限的部分从最旧的删起。按天的查询走索引。网站列表每页 100 条。
+不会越来越慢，也不丢数据。主库只保留最近两年的请求记录，更早的按年归档成独立文件，放在 `data/archive/` 下，比如 `requests-2024.db`。后台每 6 小时检查一次有没有要归档的年份。按天的查询走索引。网站全部保留，没有数量上限，列表分页显示。
 
-2026-12-03 用 100 万条请求和 5000 个网站实测：当日汇总 2.3 毫秒，请求日志翻到第 200 页 1.1 毫秒，网站列表约 1 毫秒，按天列表 120 毫秒。
+2026-12-03 用 100 万条请求和 5000 个网站实测：当日汇总 2.3 毫秒，请求日志翻到第 200 页 1.1 毫秒，网站列表约 1 毫秒，按天列表 120 毫秒。把一整年的 60 万条归档用了 5.3 秒。
+
+**问：第一次归档是什么时候？**
+
+2028-01-01。某一年的记录在它结束两年后的 1 月 1 日归档：2026 年的记录整个 2027 年都留在主库里，到 2028-01-01 这天搬进 `data/archive/requests-2026.db`。记录从 2026 年 12 月开始记，所以这是第一次。后台每 6 小时检查一次，这一天里就会做完。
+
+**问：网站到了几百万、几千万个会怎样？**
+
+不会出错，只有搜索变慢。网站不分表也不归档，全部在一张表里。列表翻页、统计总数、切换拦截走的都是索引或计数器，网站再多也是毫秒级。搜索躲不掉，它要把全部主机名扫一遍。
+
+2026-12-03 用 1000 万个网站实测：列表第 1 页 6 毫秒，统计总数 0.4 毫秒，切换拦截 3 毫秒，翻到最后一页（第 10 万页）3 秒。搜索 7 到 11 秒，机器忙的时候 10 到 23 秒。等待期间页面显示“搜索中…”，先发后到的旧结果不会覆盖新结果。各项结果都和直接用 SQL 查出来的一致。
 
 **问：证书会过期吗？**
 
@@ -3148,9 +3356,19 @@ sqlite3 data/claude_stub.db ".backup <备份路径>"
 sqlite3 data/claude_stub.db "delete from requests; delete from sites;"
 ```
 
-清空后所有网站都回到默认放行。
+清空后所有网站都回到默认放行。网站数量的计数器由触发器维护，清空后自动归零。
 
-请求记录有保留上限，超出部分由后台自动清理，见 `README.md` 的“长期运行”。
+主库只保留最近两年的请求记录，更早的在 `data/archive/` 里，见 `README.md` 的“长期运行”。
+
+**问：归档的记录怎么查看？**
+
+控制台只显示主库里最近两年的记录。归档文件可以用任何 SQLite 工具打开：
+
+```
+sqlite3 data/archive/requests-2024.db 'select count(*) from requests'
+```
+
+这个工具不提供在控制台里翻看归档的功能。
 
 ## 范围
 
@@ -3174,68 +3392,130 @@ sqlite3 data/claude_stub.db "delete from requests; delete from sites;"
 用户提出：账本里按天、请求日志、网站等随着使用可能爆炸式增长，需要能不间断运行 30 年不维护也能正常使用。
 
 - [x] **Step 1: 证书覆盖 30 年**。CA 40 年、叶证书 35 年；CA 剩余有效期不够时启动自动换新，旧的 CA 留在信任文件里
-- [x] **Step 2: 请求记录有上限**。`REQUESTS_KEEP`、`PRUNE_BATCH`、`INTERVAL_SECONDS`；后台维护随两个监听一起启动和停止
+- [x] **Step 2: 请求记录的数量有节制**。后台维护随两个监听一起启动和停止。这一步最初做的是“超过上限就删”，后来按用户意见改成了按年归档，见 Task 12
 - [x] **Step 3: 查询走索引**。`ts`、`domain` 建索引，按天查询改成时间范围；测试用 `EXPLAIN QUERY PLAN` 确认真的用上了索引
 - [x] **Step 4: 网站列表分页**，每页 100 条；被查询次数存在 `sites.check_count`
 - [x] **Step 5: 启动时核对数据库结构**，和模型不一致就拒绝启动
 - [x] **Step 6: 两个迁移**，一张表一个文件；测试在临时数据库上真的跑迁移
 - [x] **Step 7: 全量测试**：`uv run pytest -q`，`47 passed`
-- [x] **Step 8: 100 万条请求、5000 个网站实测**，数字见设计文档第 15 节
+- [x] **Step 8: 100 万条请求、5000 个网站实测**，数字见设计文档第 16 节
 - [x] **Step 9: 浏览器里检查账本页 16 项**：两个列表的翻页、搜索、拦截开关、页面间跳转、窄屏
 
 **产出代码** `claude_stub/maintenance.py`
 
 ```python
-"""后台维护：给请求记录的数量设上限，让数据库的大小不会随使用时间无限增长。"""
+"""后台维护：把保留窗口之外的请求记录按年归档，主库里始终只有最近两年的数据。"""
 import asyncio
+import datetime as dt
 import logging
+from pathlib import Path
 
-from sqlalchemy import func, select, text
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from claude_stub import db
+from claude_stub.config import ARCHIVE_DIR
 
 logger = logging.getLogger("claude_stub.maintenance")
 
-# 最多保留的请求记录数，超出部分从最旧的删起。按每个会话预检十来个域名算，这个上限够用几十年。
-REQUESTS_KEEP = 1_000_000
-# 每批删除的条数。分批删，避免一个大事务长时间占着数据库，挡住正在应答的请求。
-PRUNE_BATCH = 5_000
 # 两次维护之间的间隔，单位秒。
 INTERVAL_SECONDS = 6 * 3600
 
+# 归档表和主库的 requests 用同一组列。写明列名，不依赖两边列的物理顺序。
+COLUMNS = ", ".join(db.RequestRecord.__table__.columns.keys())
 
-async def prune_requests(keep: int = REQUESTS_KEEP, batch: int = PRUNE_BATCH) -> int:
-    """只保留最新的 keep 条请求记录，返回删掉的条数。"""
+
+def retention_start(now: dt.datetime) -> dt.datetime:
+    """主库里的请求记录从这个时刻起保留。在 2026 年就是 2025-01-01：今年和去年两年。"""
+    return dt.datetime(now.year - 1, 1, 1)
+
+
+async def archive_old_requests(archive_dir: Path, now: dt.datetime | None = None) -> dict[int, int]:
+    """把保留窗口之前、整年的请求记录搬到归档文件里。返回 {年份: 条数}，没有要搬的就是空字典。
+
+    每个年份一个文件 requests-<年份>.db，表结构和主库的 requests 一样。
+    搬移分两步：先写归档，再从主库删。重复执行是安全的：归档里已经有同一行就跳过，主库只删归档里确实有的行。
+    所以中途被打断，下一次会接着做完，不丢行，也不会重复。
+    """
+    now = now or dt.datetime.now()
+    window = retention_start(now)
+    # 比较时用不带小数秒的时间字符串，这样主库里带不带小数秒的记录都能被准确地划分到年份里。
     async with db.sessions()() as session:
-        newest = await session.scalar(select(func.max(db.RequestRecord.id))) or 0
-    cutoff = newest - keep  # 保留 id 大于 cutoff 的记录
-    deleted = 0
-    while True:
-        async with db.sessions()() as session:
-            result = await session.execute(
-                text(
-                    "DELETE FROM requests WHERE id IN "
-                    "(SELECT id FROM requests WHERE id <= :cutoff ORDER BY id LIMIT :batch)"
-                ),
-                {"cutoff": cutoff, "batch": batch},
+        years = [
+            int(row[0])
+            for row in await session.execute(
+                text("SELECT DISTINCT strftime('%Y', ts) FROM requests WHERE ts < :start"),
+                {"start": f"{window.year}-01-01 00:00:00"},
             )
-            await session.commit()
-        count = result.rowcount
-        if count == 0:
-            return deleted
-        deleted += count
-        await asyncio.sleep(0)  # 让出控制权，不耽误正在处理的请求
+        ]
+    archived = {}
+    for year in years:
+        if year >= window.year:  # 保留窗口里的年份不归档
+            continue
+        count = await _archive_year(archive_dir, year)
+        if count:
+            archived[year] = count
+    return archived
 
 
-async def run_once() -> int:
-    """跑一轮维护：裁掉超出上限的请求记录，更新查询优化器的统计信息。返回删掉的条数。"""
-    deleted = await prune_requests()
+async def _archive_year(archive_dir: Path, year: int) -> int:
+    """把某一年的请求记录搬到 archive_dir/requests-<年份>.db，返回从主库删掉的条数。"""
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    path = archive_dir / f"requests-{year}.db"
+    archive_engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    try:
+        async with archive_engine.begin() as connection:
+            # 归档文件可能是上一次执行到一半留下的，所以建表前先检查，已经存在就不动它。
+            await connection.run_sync(db.RequestRecord.__table__.create, checkfirst=True)
+    finally:
+        await archive_engine.dispose()
+    bounds = {"start": f"{year}-01-01 00:00:00", "end": f"{year + 1}-01-01 00:00:00"}
+    async with db.engine().connect() as connection:
+        await connection.execute(text("ATTACH DATABASE :path AS archive"), {"path": str(path)})
+        try:
+            await _copy_to_archive(connection, bounds)
+            removed = await _remove_archived(connection, bounds)
+            await connection.commit()
+        except Exception:
+            await connection.rollback()
+            raise
+        finally:
+            await connection.execute(text("DETACH DATABASE archive"))
+    return removed
+
+
+async def _copy_to_archive(connection, bounds: dict) -> None:
+    """把某一年的行写进归档。归档里已经有同一行就跳过。"""
+    await connection.execute(
+        text(
+            f"INSERT OR IGNORE INTO archive.requests ({COLUMNS}) "
+            f"SELECT {COLUMNS} FROM main.requests WHERE ts >= :start AND ts < :end"
+        ),
+        bounds,
+    )
+
+
+async def _remove_archived(connection, bounds: dict) -> int:
+    """从主库删掉归档里确实已有的那一年的行，返回删掉的条数。"""
+    result = await connection.execute(
+        text(
+            "DELETE FROM main.requests WHERE ts >= :start AND ts < :end "
+            "AND id IN (SELECT id FROM archive.requests)"
+        ),
+        bounds,
+    )
+    return result.rowcount
+
+
+async def run_once() -> dict[int, int]:
+    """跑一轮维护：把保留窗口之外的请求记录按年归档，更新查询优化器的统计信息。返回 {年份: 条数}。"""
+    archived = await archive_old_requests(ARCHIVE_DIR)
     async with db.sessions()() as session:
         await session.execute(text("PRAGMA optimize"))
         await session.commit()
-    if deleted:
-        logger.info("请求记录超过了保留上限，已删除最旧的 %s 条", deleted)
-    return deleted
+    for year, count in archived.items():
+        logger.info("已把 %s 年的 %s 条请求记录归档到 %s", year, count, ARCHIVE_DIR / f"requests-{year}.db")
+    return archived
 
 
 async def run_forever(stop: asyncio.Event) -> None:
@@ -3257,60 +3537,121 @@ async def run_forever(stop: asyncio.Event) -> None:
 ```python
 import asyncio
 import datetime as dt
+import sqlite3
+from pathlib import Path
 
 from claude_stub import db, maintenance
 from claude_stub.tests.conftest import record
 
-TODAY = dt.date.today().isoformat()
+NOW = dt.datetime(2026, 6, 15, 12, 0, 0)
 
 
-async def test_pruning_keeps_only_the_newest_records_up_to_the_limit(temp_db):
-    base = dt.datetime.now()
-    for seconds in range(30):
-        await db.record_request(**record(ts=base + dt.timedelta(seconds=seconds)))
-
-    deleted = await maintenance.prune_requests(keep=10)
-
-    total, items = await db.list_requests(TODAY)
-    assert deleted == 20
-    assert total == 10
-    assert [item["id"] for item in items] == list(range(30, 20, -1))
+async def put(year: int, domain: str | None = None) -> None:
+    await db.record_request(**record(ts=dt.datetime(year, 3, 1, 10, 0, 0), domain=domain or f"site{year}.example"))
 
 
-async def test_nothing_is_deleted_while_under_the_limit(temp_db):
-    await db.record_request(**record())
-    await db.record_request(**record())
-
-    assert await maintenance.prune_requests(keep=10) == 0
-    assert (await db.list_requests(TODAY))[0] == 2
-
-
-async def test_pruning_works_in_batches_and_deletes_everything_past_the_limit(temp_db):
-    base = dt.datetime.now()
-    for seconds in range(25):
-        await db.record_request(**record(ts=base + dt.timedelta(seconds=seconds)))
-
-    deleted = await maintenance.prune_requests(keep=5, batch=10)
-
-    assert deleted == 20
-    assert [item["id"] for item in (await db.list_requests(TODAY))[1]] == list(range(25, 20, -1))
+def rows_by_year(database: Path) -> dict[str, int]:
+    connection = sqlite3.connect(database)
+    try:
+        return dict(connection.execute("SELECT strftime('%Y', ts), COUNT(*) FROM requests GROUP BY 1").fetchall())
+    finally:
+        connection.close()
 
 
-async def test_site_counts_survive_pruning(temp_db):
+def test_retention_window_starts_on_new_year_s_day_of_the_previous_year():
+    assert maintenance.retention_start(dt.datetime(2026, 12, 31, 23, 59)) == dt.datetime(2025, 1, 1)
+    assert maintenance.retention_start(dt.datetime(2027, 1, 1, 0, 0)) == dt.datetime(2026, 1, 1)
+
+
+async def test_whole_years_before_the_window_move_to_one_archive_file_per_year(temp_db, tmp_path):
+    for year in (2023, 2024, 2025, 2026):
+        await put(year)
+
+    archived = await maintenance.archive_old_requests(tmp_path / "archive", now=NOW)
+
+    assert archived == {2023: 1, 2024: 1}
+    assert sorted(path.name for path in (tmp_path / "archive").iterdir()) == ["requests-2023.db", "requests-2024.db"]
+    assert rows_by_year(tmp_path / "archive" / "requests-2023.db") == {"2023": 1}
+    assert rows_by_year(tmp_path / "archive" / "requests-2024.db") == {"2024": 1}
+    assert (await db.list_requests("2025-03-01"))[0] == 1
+    assert (await db.list_requests("2026-03-01"))[0] == 1
+
+
+async def test_archived_rows_are_complete_and_readable_with_any_sqlite_tool(temp_db, tmp_path):
+    await put(2024, "old.example")
+
+    await maintenance.archive_old_requests(tmp_path / "archive", now=NOW)
+
+    connection = sqlite3.connect(tmp_path / "archive" / "requests-2024.db")
+    row = connection.execute(
+        "SELECT method, path, domain, rtype, action, status, request_headers, response_body FROM requests"
+    ).fetchone()
+    columns = [info[1] for info in connection.execute("PRAGMA table_info(requests)")]
+    indexes = {info[0] for info in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    connection.close()
+    assert row == (
+        "GET", "/api/web/domain_info", "old.example", "GET /api/web/domain_info", "allowed", 200,
+        '{"host": "api.anthropic.com"}', '{"can_fetch": true}',
+    )
+    assert columns == [column.name for column in db.RequestRecord.__table__.columns]
+    assert {"ix_requests_ts", "ix_requests_domain"} <= indexes
+    assert (await db.list_requests("2024-03-01")) == (0, [])
+
+
+async def test_an_interrupted_run_is_finished_by_the_next_one_without_losing_or_duplicating_rows(temp_db, tmp_path, monkeypatch):
+    await put(2024)
+    archive_dir = tmp_path / "archive"
+
+    async def forget_to_delete(*_args):
+        return 0
+
+    monkeypatch.setattr(maintenance, "_remove_archived", forget_to_delete)  # 上一次执行到“写了归档、还没删主库”就断了
+    await maintenance.archive_old_requests(archive_dir, now=NOW)
+    assert (await db.list_requests("2024-03-01"))[0] == 1
+    assert rows_by_year(archive_dir / "requests-2024.db") == {"2024": 1}
+
+    monkeypatch.undo()
+    assert await maintenance.archive_old_requests(archive_dir, now=NOW) == {2024: 1}
+    assert (await db.list_requests("2024-03-01")) == (0, [])
+    assert rows_by_year(archive_dir / "requests-2024.db") == {"2024": 1}
+
+
+async def test_records_of_a_year_are_archived_on_new_year_s_day_two_years_later(temp_db, tmp_path):
+    # 2026 年的记录：整个 2027 年都还在保留窗口里，到 2028-01-01 窗口变成“2027-01-01 至今”时才归档。
+    await put(2026)
+    archive_dir = tmp_path / "archive"
+
+    assert await maintenance.archive_old_requests(archive_dir, now=dt.datetime(2027, 12, 31, 23, 59)) == {}
+    assert not archive_dir.exists()
+    assert await maintenance.archive_old_requests(archive_dir, now=dt.datetime(2028, 1, 1, 0, 0)) == {2026: 1}
+    assert (await db.list_requests("2026-03-01")) == (0, [])
+    assert rows_by_year(archive_dir / "requests-2026.db") == {"2026": 1}
+
+
+async def test_rows_inside_the_window_are_left_alone_and_no_archive_is_created(temp_db, tmp_path):
+    await db.record_request(**record(ts=dt.datetime(2025, 1, 1, 0, 0, 1)))  # 保留窗口的第一天
+    await db.record_request(**record(ts=NOW))
+
+    assert await maintenance.archive_old_requests(tmp_path / "archive", now=NOW) == {}
+    assert not (tmp_path / "archive").exists()
+    assert (await db.list_requests("2025-01-01"))[0] == 1
+
+
+async def test_site_counts_do_not_depend_on_archived_requests(temp_db, tmp_path):
     for _ in range(3):
         await db.touch_site("astral.sh")
-    await db.record_request(**record())
+    await put(2024, "astral.sh")
 
-    await maintenance.prune_requests(keep=0)
+    await maintenance.archive_old_requests(tmp_path / "archive", now=NOW)
 
-    assert (await db.list_requests(TODAY))[0] == 0
     assert (await db.list_sites())[1][0]["check_count"] == 3
 
 
-async def test_one_round_runs_cleanly_and_reports_how_many_rows_it_deleted(temp_db):
-    await db.record_request(**record())
+async def test_one_round_runs_cleanly_and_reports_what_it_archived(temp_db, tmp_path, monkeypatch):
+    monkeypatch.setattr(maintenance, "ARCHIVE_DIR", tmp_path / "archive")
+    await put(2026)
 
-    assert await maintenance.run_once() == 0  # 低于上限，不删任何东西
+    assert await maintenance.run_once() == {}
 
 
 async def test_maintenance_repeats_until_told_to_stop(temp_db, monkeypatch):
@@ -3418,6 +3759,7 @@ async def test_upgrading_an_existing_database_keeps_its_data_and_backfills_check
         assert (sites["astral.sh"]["check_count"], sites["astral.sh"]["blocked"]) == (2, False)
         assert (sites["docs.python.org"]["check_count"], sites["docs.python.org"]["blocked"]) == (1, True)
         assert (await db.list_requests("2026-12-03"))[0] == 3
+        assert await db.count_sites() == (2, 1)  # 计数器按原有数据回填
     finally:
         await db.dispose()
 ```
@@ -3582,6 +3924,322 @@ def setup_logging() -> None:
 ```
 ---
 
+---
+
+### Task 12: 请求记录按年归档
+
+**Files:**
+- Modify: `claude_stub/maintenance.py`、`claude_stub/config.py`、`README.md`、`docs/qa.md`
+- Test: `claude_stub/tests/test_maintenance.py`
+
+用户否掉了“请求记录上限”，提出：主库存最近两年，比如 2026 年保留 2025-01-01 到当前的，其余按年归档；网站列表不设上限；统计只统计最近的。先判断可行，再实现。
+
+判断：可行。做法和不做按年分表、不给网站分表的理由见设计文档第 14 节。
+
+实现：`archive_old_requests` 把保留窗口之前整年的记录搬到 `ARCHIVE_DIR/requests-<年份>.db`。先写归档，再删主库，两步都按 id 对齐，重复执行安全。年份的比较用不带小数秒的时间字符串，主库里带不带小数秒的记录都能准确划分。归档文件建表时先检查表在不在，这是被打断后重跑测试抓出来的问题：`Table.create` 默认不检查。
+
+- [x] **Step 1: 写测试，确认失败**（`AttributeError`，函数还不存在）
+- [x] **Step 2: 写实现，确认通过**：`uv run pytest -q`，`49 passed`
+- [x] **Step 3: 100 万条实测**：2024 年 60 万条，2025 和 2026 年各 20 万条。归档 2024 年用了 5.3 秒，归档文件里的行数、id 之和、字节数之和、起止时间都和归档前的主库一致；再执行一次没有东西可归档
+---
+
+### Task 13: 网站表支撑千万行
+
+**Files:**
+- Create: `alembic/versions/sites_20261203130843_add_list_indexes.py`、`alembic/versions/counters_20261203132453_add_site_counters.py`
+- Modify: `claude_stub/db.py`、`claude_stub/static/index.html`、`claude_stub/tests/test_db.py`、`claude_stub/tests/test_maintenance.py`、`claude_stub/tests/test_migrations.py`
+- Test: `claude_stub/tests/test_db.py`
+
+用户指出两处：第一次归档是 2028-01-01，不是 2027 年；网站 30 年可能超过百万甚至千万行，慢一点没关系，只要不出错。
+
+归档时间。`retention_start` 取上一年的 1 月 1 日，2026 年的记录到 2028-01-01 才出保留窗口，代码本来就是对的。错的是 README 里“某一年的记录在它结束后的下一年里被归档”这句话，已改，并补了一个测试把这个时间点固定下来。
+
+网站规模。先在 1000 万行的临时库上实测，再按测到的问题改。数字和原因见设计文档第 17 节。
+
+- [x] **Step 1: 列表和统计不随行数变慢**。`last_seen_at`、`blocked` 上建索引，两个迁移各建一个；总数和被拦截数记在 `counters` 表里，由 `sites` 表上的触发器增减，绕过服务直接用 SQL 改表也跟着变。测试覆盖计数器的增、减、改，以及列表和总数确实走索引
+- [x] **Step 2: 并发预检**。同一个新网站的 20 个预检同时到达，原先两个请求都判断“还没有这个网站”，其中一个插入时撞上唯一约束。新建和累加改成一条 UPSERT 语句
+- [x] **Step 3: 搜索拆成两条语句**。数总数和取本页合成一条时，数据库要先把所有命中的行攒进临时文件，命中 1000 万行时实测涨到 894 MB。拆开后没有中间文件。测试先失败（只有一条语句），写完后通过；断言搜索是两条语句、不含 `OVER`
+- [x] **Step 4: 账本页只认最后一次请求的结果**。搜索慢到秒级后，先发的请求可能后到，把新结果覆盖成旧结果。用无头 Chrome 复现了，加上请求序号和“搜索中…”之后 9 项检查全过
+- [x] **Step 5: 全量测试**：`uv run pytest -q`，全部通过
+- [x] **Step 6: 1000 万行实测**：搜索的匹配数和本页内容、每一页的内容、计数器里的两个数，都和直接用 SQL 查出来的一致
+
+**产出代码** `alembic/versions/sites_20261203130843_add_list_indexes.py`
+
+```python
+"""sites: 给 last_seen_at 和 blocked 建索引
+
+网站列表按最近发现倒序分页时走 last_seen_at 的索引，不用每次把整张表排一遍。
+统计被拦截的网站数量时走 blocked 的索引，只扫被拦截的那几条。
+
+Revision ID: sites_20261203130843
+Revises: sites_20261203115110
+Create Date: 2026-12-03 13:08:43
+"""
+from alembic import op
+import sqlalchemy as sa
+
+# revision identifiers, used by Alembic.
+revision = 'sites_20261203130843'
+down_revision = 'sites_20261203115110'
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    """Upgrade schema."""
+    # IF NOT EXISTS：索引已经存在时这条迁移重复执行也不会出错。
+    op.create_index(op.f('ix_sites_blocked'), 'sites', ['blocked'], unique=False, if_not_exists=True)
+    op.create_index(op.f('ix_sites_last_seen_at'), 'sites', ['last_seen_at'], unique=False, if_not_exists=True)
+
+
+def downgrade() -> None:
+    """Downgrade schema."""
+    op.drop_index(op.f('ix_sites_last_seen_at'), table_name='sites', if_exists=True)
+    op.drop_index(op.f('ix_sites_blocked'), table_name='sites', if_exists=True)
+```
+
+**产出代码** `alembic/versions/counters_20261203132453_add_site_counters.py`
+
+```python
+"""counters: 网站数量改由计数器和触发器维护
+
+数网站总数时不再扫描 sites 表，网站再多都是常数时间。
+新建 counters 表，两行：sites_total 和 sites_blocked，按 sites 表里现有的数据回填。
+再在 sites 表上挂三个触发器，插入、删除、改拦截状态时自动增减。
+
+Revision ID: counters_20261203132453
+Revises: sites_20261203130843
+Create Date: 2026-12-03 13:24:53
+"""
+from alembic import op
+import sqlalchemy as sa
+
+from claude_stub.db import SITE_COUNTER_TRIGGER_NAMES, SITE_COUNTER_TRIGGERS, SITES_BLOCKED, SITES_TOTAL
+
+# revision identifiers, used by Alembic.
+revision = 'counters_20261203132453'
+down_revision = 'sites_20261203130843'
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    """Upgrade schema."""
+    op.create_table(
+        'counters',
+        sa.Column('name', sa.Text(), nullable=False),
+        sa.Column('value', sa.Integer(), server_default=sa.text('0'), nullable=False),
+        sa.PrimaryKeyConstraint('name'),
+        if_not_exists=True,  # 表已经存在时不做任何事
+    )
+    # 回填按 sites 表当前的数据算一遍，重复执行结果相同。
+    op.execute(f"INSERT OR REPLACE INTO counters (name, value) SELECT '{SITES_TOTAL}', COUNT(*) FROM sites")
+    op.execute(
+        f"INSERT OR REPLACE INTO counters (name, value) "
+        f"SELECT '{SITES_BLOCKED}', COUNT(*) FROM sites WHERE blocked = 1"
+    )
+    for trigger in SITE_COUNTER_TRIGGERS:
+        op.execute(trigger)
+
+
+def downgrade() -> None:
+    """Downgrade schema."""
+    for name in SITE_COUNTER_TRIGGER_NAMES:
+        op.execute(f'DROP TRIGGER IF EXISTS {name}')
+    op.drop_table('counters')
+```
+---
+
+### Task 14: 公开仓库，加上 GitHub Pages 文档站
+
+**Files:**
+- Create: `claude_stub/docs_site.py`、`claude_stub/tests/test_docs_site.py`、`.github/workflows/pages.yml`
+- Modify: `claude_stub/config.py`、`.gitignore`、`README.md`
+- Test: `claude_stub/tests/test_docs_site.py`
+
+用户要求：完成后推送，仓库改为 public，加一个 Pages。“Pages”理解为文档站：把 `README.md` 和 `docs/qa.md` 渲染成静态网页发布出去。站点里只有这两个文档，没有账本，数据库和证书不进仓库。
+
+- [x] **Step 1: 写测试，确认失败**（`ImportError`，模块还不存在）
+- [x] **Step 2: 写实现，确认通过**。渲染和样式复用 `pages.py`。站点在仓库自己的子路径下，两个文档页之间用相对路径链接；导航里另有一个回到仓库的链接
+- [x] **Step 3: 工作流**。推送到 `main` 时执行 `uv run python -m claude_stub.docs_site` 并发布。用到的 5 个 action 的版本是在 GitHub 上逐个查过的最新大版本
+- [x] **Step 4: 全量测试**：`uv run pytest -q`，`55 passed`
+- [ ] **Step 5: 提交并推送，仓库改为 public，开启 Pages，确认站点能访问**。结果记在文末的验证记录里
+
+**产出代码** `claude_stub/docs_site.py`
+
+```python
+"""文档站：把 README.md 和 docs/qa.md 渲染成静态网页，发布到 GitHub Pages。
+
+在仓库根目录执行：
+
+    uv run python -m claude_stub.docs_site
+
+网页写到 SITE_DIR。推送到 GitHub 后，.github/workflows/pages.yml 执行同一条命令并发布。
+渲染和样式与控制台的“使用说明”“常见问题”两个页面相同，内容只有 Markdown 文件里的一份。
+站点里只有文档，没有账本：数据库和证书在 data/ 下，不进仓库，也不会出现在站点里。
+站点发布在仓库自己的子路径下，所以页面之间的链接都是相对路径。
+"""
+from pathlib import Path
+
+from claude_stub import pages
+from claude_stub.config import QA_PATH, README_PATH, ROOT_DIR, SITE_DIR
+
+REPO_URL = "https://github.com/AbelWangYaBo/claude-stub"
+
+# 文档站的页面：标题、生成的文件名、页面上渲染的文件。第一个是站点的首页。
+SITE_PAGES = (
+    ("使用说明", "index.html", README_PATH),
+    ("常见问题", "qa.html", QA_PATH),
+)
+
+PAGE = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · claude-stub</title>
+<style>
+{css}
+</style>
+</head>
+<body>
+<div class="sheet doc">
+  <header class="masthead">
+    {nav}
+    <p class="sub">内容来自仓库的 <code>{shown}</code>，推送后自动更新。</p>
+  </header>
+  <article class="doc-body">
+{body}  </article>
+</div>
+</body>
+</html>
+"""
+
+
+def nav(current: str) -> str:
+    """文档站的导航：两个文档页，外加回到仓库的链接。标出当前页。"""
+    links = []
+    for title, name, _ in SITE_PAGES:
+        href = "./" if name == "index.html" else f"./{name}"
+        mark = ' aria-current="page"' if name == current else ""
+        links.append(f'<a href="{href}"{mark}>{title}</a>')
+    links.append(f'<a href="{REPO_URL}">GitHub 仓库</a>')
+    return '<nav class="pages" aria-label="页面">' + "".join(links) + "</nav>"
+
+
+def build(output_dir: Path = SITE_DIR) -> list[Path]:
+    """渲染全部页面，写到 output_dir。返回写出的文件。"""
+    written = []
+    for title, name, source in SITE_PAGES:
+        body = pages.render_markdown(source.read_text(encoding="utf-8"))
+        target = output_dir / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            PAGE.format(title=title, css=pages.shared_css(), nav=nav(name), shown=source.relative_to(ROOT_DIR).as_posix(), body=body),
+            encoding="utf-8",
+        )
+        written.append(target)
+    return written
+
+
+def main() -> None:
+    for path in build():
+        print(f"已生成 {path.relative_to(ROOT_DIR)}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+**产出代码** `claude_stub/tests/test_docs_site.py`
+
+```python
+import re
+
+from claude_stub import docs_site
+
+
+def read(path):
+    return path.read_text(encoding="utf-8")
+
+
+def nav_of(page: str) -> str:
+    return re.search(r"<nav.*?</nav>", page, re.S).group(0)
+
+
+def test_site_has_the_two_document_pages_linked_by_relative_paths(tmp_path):
+    # 站点发布在 https://<账号>.github.io/claude-stub/ 这样的子路径下，页面之间的链接只能是相对的。
+    written = sorted(path.relative_to(tmp_path).as_posix() for path in docs_site.build(tmp_path))
+
+    assert written == ["index.html", "qa.html"]
+    readme, qa = read(tmp_path / "index.html"), read(tmp_path / "qa.html")
+    assert "<h1>claude-stub</h1>" in readme
+    assert "<h1>常见问题</h1>" in qa
+    assert 'href="./qa.html"' in nav_of(readme)
+    assert 'href="./"' in nav_of(qa)
+    assert 'aria-current="page">使用说明</a>' in nav_of(readme)
+    assert 'aria-current="page">常见问题</a>' in nav_of(qa)
+    assert not re.search(r'href="/', readme + qa)
+
+
+def test_site_pages_use_the_console_styles_and_have_no_ledger(tmp_path):
+    docs_site.build(tmp_path)
+
+    for name in ("index.html", "qa.html"):
+        page = read(tmp_path / name)
+        assert page.count("<style>") == 1
+        assert ".doc-body table" in page
+        assert "账本" not in nav_of(page)
+```
+
+**产出代码** `.github/workflows/pages.yml`
+
+```yaml
+# 文档站：把 README.md 和 docs/qa.md 渲染成静态网页，发布到 GitHub Pages。
+# 每次推送到 main 都重新生成。生成的命令和本地一样：uv run python -m claude_stub.docs_site
+name: 文档站
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# 发布 Pages 需要这两个权限。
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 同一时间只发布一次，新的发布开始时取消还没完成的旧发布。
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - run: uv sync --frozen
+      - run: uv run python -m claude_stub.docs_site
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
+```
+---
+
 ## 验证记录（2026-12-03）
 
 完成前跑了一遍整体验证脚本，10 个部分共 21 项检查，0 失败。
@@ -3639,3 +4297,8 @@ claude -p "用 WebFetch 工具抓取 https://astral.sh ，然后用一句话告�
 - 旧数据库带着数据升级：12 条请求、2 个网站都在，被查询次数按请求记录回填。
 - 新项目试启动：旧服务占着 443，新服务在绑定端口处按预期退出，退出码 1。说明它之前的数据库结构核对和证书生成两步都通过了。
 - 信任文件里并入了旧项目的 CA。只靠 `settings.json` 的 Claude Code 会话在证书路径切换后，对着还在运行的旧服务做 WebFetch，直接成功，切换没有空窗。
+
+**2026-12-03 补充：请求记录按年归档。**
+
+- 49 个测试通过。
+- 100 万条实测：把一整年的 60 万条归档用了 5.3 秒，内容逐项核对一致。归档后主库文件还是 324 MB，空间由新记录复用。
